@@ -3,6 +3,12 @@
 $projectRoot = Get-ProjectRoot
 Set-Location $projectRoot
 
+Write-Host "Checking release configuration..."
+& npm.cmd run check:release
+if ($LASTEXITCODE -ne 0) {
+  exit $LASTEXITCODE
+}
+
 Write-Host "Checking local Android build tools..."
 $javaHome = Use-JavaHome
 Write-Host "JAVA_HOME: $javaHome"

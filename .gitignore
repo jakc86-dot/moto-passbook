@@ -9,6 +9,10 @@ work/
 outputs/
 tools/
 secrets/
+.env
+.env.local
+.env.*.local
+server/data/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

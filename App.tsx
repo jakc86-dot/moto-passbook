@@ -1,7 +1,7 @@
-import AsyncStorage from "@react-native-async-storage/async-storage";
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
+  AppState,
   KeyboardAvoidingView,
   Linking,
   Modal,
@@ -10,12 +10,20 @@ import {
   SafeAreaView,
   ScrollView,
   StatusBar,
+  Switch,
   StyleSheet,
   Text,
   TextInput,
   View
 } from "react-native";
 import { StatusBar as ExpoStatusBar } from "expo-status-bar";
+import { usePersistentData } from "./src/usePersistentData";
+import { assertAppData, decodeBackup, encodeBackup, parseNonNegativeNumber } from "./src/dataSafety";
+import { readBackupFile, shareBackupFile } from "./src/backupFiles";
+import { requestReminderPermission, syncReminders } from "./src/reminders";
+import { handoverClient, handoverConfigured, HandoverError, newAccessToken, type HandoverResponse } from "./src/handoverClient";
+import { privacySections, privacyUrl } from "./src/privacy";
+import { mileageTimestamp, addCalendarMonths, filterRecords, recordFilterError, emptyRecordFilter, type RecordFilter } from "./src/recordTools";
 
 type TabKey = "overview" | "maintenance" | "fuel" | "settings";
 type ThemeMode = "light" | "dark";
@@ -24,6 +32,7 @@ type TextSizeMode = "small" | "normal" | "large";
 type AppPreferences = {
   themeMode: ThemeMode;
   textSizeMode: TextSizeMode;
+  remindersEnabled?: boolean;
 };
 
 type HandoverFlowStatus = "waiting" | "buyer_requested" | "seller_approved" | "completed" | "expired";
@@ -33,6 +42,8 @@ type HandoverSession = {
   role: HandoverRole;
   code: string;
   ownerToken?: string;
+  buyerToken?: string;
+  receivedLocally?: boolean;
   bikeId?: string | null;
   status: HandoverFlowStatus;
   createdAt: string;
@@ -61,6 +72,9 @@ type MaintenanceRecord = {
   shop: string;
   costKrw: number;
   memo: string;
+  scheduleId?: string | null;
+  updatedAt?: string;
+  odometerUpdatedAt?: string;
 };
 
 type FuelRecord = {
@@ -72,6 +86,8 @@ type FuelRecord = {
   liters: number;
   costKrw: number;
   memo: string;
+  updatedAt?: string;
+  odometerUpdatedAt?: string;
 };
 
 type OdometerRecord = {
@@ -80,6 +96,8 @@ type OdometerRecord = {
   date: string;
   odometerKm: number;
   memo: string;
+  updatedAt?: string;
+  odometerUpdatedAt?: string;
 };
 
 type ScheduleItem = {
@@ -88,6 +106,8 @@ type ScheduleItem = {
   title: string;
   category: string;
   intervalKm: number;
+  intervalMonths?: number;
+  baselineDate?: string;
   warningKm: number;
   memo: string;
 };
@@ -104,7 +124,11 @@ type AppData = {
   dismissedAlertKeys: string[];
   preferences: AppPreferences;
   handoverSession: HandoverSession | null;
+  trash: TrashEntry[];
 };
+
+type TrashPayload = Pick<AppData, "bikes" | "maintenanceRecords" | "fuelRecords" | "odometerRecords" | "schedules">;
+type TrashEntry = { id: string; deletedAt: string; label: string; bikeId: string; payload: TrashPayload };
 
 type MaintenanceHandoverData = {
   version: 1;
@@ -130,12 +154,16 @@ type OdometerActivity = {
   odometerKm: number;
   source: "정비" | "주유" | "키로수";
   title: string;
+  updatedAt?: string;
 };
 
 type MaintenanceAlert = ScheduleItem & {
   lastServiceKm: number | null;
   nextDueKm: number;
   dueInKm: number;
+  nextDueDate: string | null;
+  dueInDays: number | null;
+  lastServiceDate: string | null;
   status: "overdue" | "soon" | "upcoming";
 };
 
@@ -185,6 +213,8 @@ type ScheduleForm = {
   title: string;
   category: string;
   intervalKm: string;
+  intervalMonths: string;
+  baselineDate: string;
   warningKm: string;
   memo: string;
 };
@@ -207,20 +237,24 @@ type CatalogModel = {
   name: string;
 };
 
-type DrivetrainType = "chain" | "belt" | "shaft";
+type DrivetrainType = "chain" | "belt" | "shaft" | "cvt";
 
 type ScheduleTemplate = Omit<ScheduleItem, "id" | "bikeId"> & {
   drivetrains?: DrivetrainType[];
 };
 
+const showAlert: typeof Alert.alert = (title, message, buttons, options) => {
+  if (Platform.OS === "web") {
+    globalThis.alert([title, message].filter(Boolean).join("\n"));
+  } else {
+    Alert.alert(title, message, buttons, options);
+  }
+};
 const STORAGE_KEY = "moto-passbook-data-v1";
-const HANDOVER_STORAGE_PREFIX = "moto-passbook-handover-code-";
 const REMINDER_INTERVAL_DAYS = 30;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const COLLAPSED_LIST_LIMIT = 5;
 const VPIC_BASE_URL = "https://vpic.nhtsa.dot.gov/api/vehicles";
-const APP_HANDOVER_API_URL = "";
-const APP_HANDOVER_API_KEY = "";
 const HANDOVER_EXPIRES_HOURS = 48;
 const HANDOVER_POLL_MS = 5000;
 
@@ -430,6 +464,8 @@ const commonManualInspectionTemplates: ScheduleTemplate[] = [
 ];
 
 const drivetrainScheduleTemplates: Record<DrivetrainType, ScheduleTemplate[]> = {
+  // CVT service intervals must be set from the owner's model/year/market manual.
+  cvt: [],
   chain: [
     {
       title: "체인 청소/윤활",
@@ -934,7 +970,8 @@ const emptyData: AppData = {
     themeMode: "light",
     textSizeMode: "normal"
   },
-  handoverSession: null
+  handoverSession: null,
+  trash: []
 };
 
 const categories = ["엔진오일", "필터", "점화", "타이어", "브레이크", "체인", "벨트", "샤프트", "구동계", "전기", "외장", "점검", "기타"];
@@ -1016,9 +1053,6 @@ const sanitizeIsoDate = (date?: string | null) => {
 };
 
 const newId = (prefix: string) => `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-const newHandoverCode = () =>
-  Array.from({ length: 12 }, () => Math.floor(Math.random() * 10)).join("");
-const newHandoverOwnerToken = () => `${Date.now().toString(36)}-${newId("owner")}-${Math.random().toString(36).slice(2, 10)}`;
 const normalizeHandoverCode = (value: string) => value.replace(/\D/g, "").slice(0, 12);
 const formatHandoverCode = (value: string) =>
   normalizeHandoverCode(value)
@@ -1032,13 +1066,15 @@ const normalizeHandoverStatus = (status?: string | null): HandoverFlowStatus =>
     : "waiting";
 const normalizeHandoverSession = (session?: Partial<HandoverSession> | null): HandoverSession | null => {
   const code = normalizeHandoverCode(session?.code ?? "");
-  if (code.length !== 12) return null;
+  if (code.length !== 12 && !(session?.role === "seller" && session.ownerToken && !code)) return null;
   const createdAt = session?.createdAt ?? new Date().toISOString();
   const expiresAt = session?.expiresAt ?? handoverExpiresAt();
   return {
     role: session?.role === "buyer" ? "buyer" : "seller",
     code,
     ownerToken: session?.ownerToken,
+    buyerToken: session?.buyerToken,
+    receivedLocally: session?.receivedLocally === true,
     bikeId: session?.bikeId ?? null,
     status: isIsoExpired(expiresAt) ? "expired" : normalizeHandoverStatus(session?.status),
     createdAt,
@@ -1053,20 +1089,7 @@ const handoverFlowStatusText = (status?: HandoverFlowStatus | null) => {
   if (status === "expired") return "48시간 만료";
   return "구매자 요청 대기";
 };
-const handoverApiBaseUrl = () => APP_HANDOVER_API_URL.trim().replace(/\/+$/g, "");
-const hasAdminHandoverCloud = () => Boolean(handoverApiBaseUrl());
-const handoverCollectionUrl = () => {
-  const base = handoverApiBaseUrl();
-  return base.endsWith("/handovers") ? base : `${base}/handovers`;
-};
-const handoverDocumentUrl = (code: string) => `${handoverCollectionUrl()}/${encodeURIComponent(code)}`;
-const handoverApiHeaders = () => ({
-  "Content-Type": "application/json",
-  ...(APP_HANDOVER_API_KEY.trim()
-    ? { Authorization: `Bearer ${APP_HANDOVER_API_KEY.trim()}`, "x-api-key": APP_HANDOVER_API_KEY.trim() }
-    : {})
-});
-const numberOnly = (value: string) => Number(value.replace(/[^0-9.]/g, ""));
+const numberOnly = parseNonNegativeNumber;
 const formatKm = (value: number) => `${Math.round(value).toLocaleString("ko-KR")} km`;
 const formatKrw = (value: number) => `${Math.round(value).toLocaleString("ko-KR")}원`;
 const normalizeCatalogText = (value: string) => value.trim().replace(/\s+/g, " ");
@@ -1084,7 +1107,7 @@ const openExternalUrl = async (url: string) => {
   try {
     await Linking.openURL(url);
   } catch {
-    Alert.alert("연결 실패", "외부 앱이나 브라우저를 열 수 없습니다.");
+    showAlert("연결 실패", "외부 앱이나 브라우저를 열 수 없습니다.");
   }
 };
 const stableIdPart = (value: string) => {
@@ -1123,6 +1146,7 @@ const hasAnyModelToken = (model: string, tokens: string[]) => {
 const drivetrainForBike = (bike: BikeProfile): DrivetrainType => {
   const make = catalogKey(bike.manufacturer);
   const model = catalogKey(bike.model);
+  if (make === "HONDA" && /^ADV160(?:ABS|CBS)?$/.test(looseCatalogKey(model))) return "cvt";
 
   if (make.includes("BMW")) {
     if (
@@ -1179,6 +1203,7 @@ const scheduleCatalogEntryForBike = (bike: BikeProfile) => {
 };
 
 const scheduleSourceForBike = (bike: BikeProfile) => {
+  if (drivetrainForBike(bike) === "cvt") return "기본 정비주기 · CVT 구동계 주기 미설정";
   return scheduleCatalogEntryForBike(bike)?.source ?? "기본 정비주기";
 };
 
@@ -1255,42 +1280,6 @@ const schedulesForBike = (bike: BikeProfile): Array<ScheduleItem & { bikeId: str
   }));
 };
 
-const applyModelSchedules = (schedules: ScheduleItem[], bike: BikeProfile) => {
-  const source = scheduleSourceForBike(bike);
-  const legacySource = scheduleCatalogEntryForBike(bike)?.source ?? "기본 정비주기";
-  const bikeSchedules = schedules.filter((schedule) => schedule.bikeId === bike.id);
-  const generated = bikeSchedules.filter((schedule) => isGeneratedScheduleForBike(schedule, bike));
-  const hasCurrentGeneratedSource = generated.some(
-    (schedule) => schedule.memo.includes(`출처: ${source}`) || schedule.memo.includes(`출처: ${legacySource}`)
-  );
-  const expectedGenerated = schedulesForBike(bike);
-  const expectedKeys = new Set(expectedGenerated.map(scheduleMergeKey));
-  if (bikeSchedules.length && !generated.length) {
-    return schedules;
-  }
-  if (bikeSchedules.length && hasCurrentGeneratedSource) {
-    const currentGeneratedKeys = new Set(generated.map(scheduleMergeKey));
-    const missingGenerated = expectedGenerated.filter(
-      (expected) => !currentGeneratedKeys.has(scheduleMergeKey(expected))
-    );
-    const cleanedSchedules = mergeDuplicateGeneratedSchedules(
-      schedules.filter(
-        (schedule) =>
-          schedule.bikeId !== bike.id ||
-          !isGeneratedScheduleForBike(schedule, bike) ||
-          expectedKeys.has(scheduleMergeKey(schedule))
-      ),
-      [bike]
-    );
-    return missingGenerated.length || cleanedSchedules.length !== schedules.length
-      ? [...cleanedSchedules, ...missingGenerated]
-      : schedules;
-  }
-  return [
-    ...schedules.filter((schedule) => schedule.bikeId !== bike.id || !isGeneratedScheduleForBike(schedule, bike)),
-    ...expectedGenerated
-  ];
-};
 
 const fetchMotorcycleMakes = async (): Promise<CatalogMake[]> => {
   const response = await fetch(`${VPIC_BASE_URL}/GetMakesForVehicleType/motorcycle?format=json`);
@@ -1328,138 +1317,6 @@ const fetchMotorcycleModels = async (make: string, year: string): Promise<Catalo
   return uniqueCatalogItems<CatalogModel>(models).sort((a, b) => a.name.localeCompare(b.name));
 };
 
-const uploadMaintenanceHandoverToCloud = async (code: string, data: MaintenanceHandoverData) => {
-  const response = await fetch(handoverCollectionUrl(), {
-    method: "POST",
-    headers: handoverApiHeaders(),
-    body: JSON.stringify({
-      code,
-      kind: data.kind,
-      ownerToken: data.ownerToken,
-      status: data.status ?? "waiting",
-      createdAt: data.createdAt,
-      expiresAt: data.expiresAt,
-      data
-    })
-  });
-  const payload = (await response.json().catch(() => ({}))) as {
-    code?: string;
-    message?: string;
-    error?: string | { message?: string };
-  };
-  if (!response.ok) {
-    const errorMessage = typeof payload.error === "string" ? payload.error : payload.error?.message;
-    throw new Error(payload.message || errorMessage || "관리자 클라우드에 인계 데이터를 저장하지 못했습니다.");
-  }
-  return normalizeHandoverCode(payload.code ?? code) || code;
-};
-
-const updateMaintenanceHandoverInCloud = async (
-  code: string,
-  patch: Partial<MaintenanceHandoverData>,
-  ownerToken?: string
-) => {
-  const response = await fetch(handoverDocumentUrl(code), {
-    method: "PATCH",
-    headers: handoverApiHeaders(),
-    body: JSON.stringify({
-      ...patch,
-      code,
-      ownerToken,
-      updatedAt: new Date().toISOString()
-    })
-  });
-  const payload = (await response.json().catch(() => ({}))) as {
-    data?: Partial<MaintenanceHandoverData> & Partial<AppData>;
-    handover?: Partial<MaintenanceHandoverData> & Partial<AppData>;
-    message?: string;
-    error?: string | { message?: string };
-  };
-  if (!response.ok) {
-    const errorMessage = typeof payload.error === "string" ? payload.error : payload.error?.message;
-    throw new Error(payload.message || errorMessage || "인계 상태를 관리자 클라우드에 저장하지 못했습니다.");
-  }
-  return normalizeMaintenanceHandoverData(
-    payload.data ?? payload.handover ?? (payload as Partial<MaintenanceHandoverData> & Partial<AppData>)
-  );
-};
-
-const deleteMaintenanceHandoverFromCloud = async (code: string, ownerToken?: string) => {
-  const response = await fetch(handoverDocumentUrl(code), {
-    method: "DELETE",
-    headers: handoverApiHeaders(),
-    body: JSON.stringify({ ownerToken })
-  });
-  if (!response.ok && response.status !== 404) {
-    const payload = (await response.json().catch(() => ({}))) as { message?: string; error?: string | { message?: string } };
-    const errorMessage = typeof payload.error === "string" ? payload.error : payload.error?.message;
-    throw new Error(payload.message || errorMessage || "인계 데이터를 관리자 클라우드에서 삭제하지 못했습니다.");
-  }
-};
-
-const downloadMaintenanceHandoverFromCloud = async (code: string) => {
-  const response = await fetch(handoverDocumentUrl(code), {
-    headers: handoverApiHeaders()
-  });
-  const payload = (await response.json().catch(() => ({}))) as {
-    data?: Partial<MaintenanceHandoverData> & Partial<AppData>;
-    handover?: Partial<MaintenanceHandoverData> & Partial<AppData>;
-    message?: string;
-    error?: string | { message?: string };
-  };
-  if (!response.ok) {
-    const errorMessage = typeof payload.error === "string" ? payload.error : payload.error?.message;
-    throw new Error(payload.message || errorMessage || "인계 코드를 관리자 클라우드에서 찾지 못했습니다.");
-  }
-  return normalizeMaintenanceHandoverData(
-    payload.data ?? payload.handover ?? (payload as Partial<MaintenanceHandoverData> & Partial<AppData>)
-  );
-};
-
-const readStoredMaintenanceHandover = async (code: string) => {
-  const saved = await AsyncStorage.getItem(`${HANDOVER_STORAGE_PREFIX}${code}`);
-  return saved ? normalizeMaintenanceHandoverData(JSON.parse(saved) as Partial<MaintenanceHandoverData> & Partial<AppData>) : null;
-};
-
-const writeStoredMaintenanceHandover = async (code: string, data: MaintenanceHandoverData) => {
-  await AsyncStorage.setItem(`${HANDOVER_STORAGE_PREFIX}${code}`, JSON.stringify(normalizeMaintenanceHandoverData(data)));
-};
-
-const updateStoredMaintenanceHandover = async (code: string, patch: Partial<MaintenanceHandoverData>) => {
-  const current = await readStoredMaintenanceHandover(code);
-  if (!current) throw new Error("현재 기기에서 찾을 수 없는 인계 코드입니다.");
-  const next = normalizeMaintenanceHandoverData({ ...current, ...patch, code });
-  await writeStoredMaintenanceHandover(code, next);
-  return next;
-};
-
-const removeStoredMaintenanceHandover = async (code: string) => {
-  await AsyncStorage.removeItem(`${HANDOVER_STORAGE_PREFIX}${code}`);
-};
-
-const loadMaintenanceHandover = async (code: string) => {
-  if (hasAdminHandoverCloud()) return downloadMaintenanceHandoverFromCloud(code);
-  const saved = await readStoredMaintenanceHandover(code);
-  if (!saved) throw new Error("현재 기기에서 찾을 수 없는 인계 코드입니다.");
-  return saved;
-};
-
-const updateMaintenanceHandover = async (
-  code: string,
-  patch: Partial<MaintenanceHandoverData>,
-  ownerToken?: string
-) => {
-  if (hasAdminHandoverCloud()) return updateMaintenanceHandoverInCloud(code, patch, ownerToken);
-  return updateStoredMaintenanceHandover(code, patch);
-};
-
-const deleteMaintenanceHandover = async (code: string, ownerToken?: string) => {
-  if (hasAdminHandoverCloud()) {
-    await deleteMaintenanceHandoverFromCloud(code, ownerToken);
-    return;
-  }
-  await removeStoredMaintenanceHandover(code);
-};
 
 const sanitizeMaintenanceRecord = (record: MaintenanceRecord): MaintenanceRecord => ({
   id: record.id,
@@ -1470,7 +1327,10 @@ const sanitizeMaintenanceRecord = (record: MaintenanceRecord): MaintenanceRecord
   title: record.title,
   shop: record.shop,
   costKrw: record.costKrw,
-  memo: record.memo
+  memo: record.memo,
+  scheduleId: record.scheduleId,
+  updatedAt: record.updatedAt,
+  odometerUpdatedAt: record.odometerUpdatedAt
 });
 
 const sanitizeFuelRecord = (record: FuelRecord): FuelRecord => ({
@@ -1484,11 +1344,7 @@ const sanitizeOdometerRecord = (record: OdometerRecord): OdometerRecord => ({
 });
 
 const latestOdometerFromData = (data: Partial<AppData>) =>
-  [
-    ...(data.maintenanceRecords ?? []),
-    ...(data.fuelRecords ?? []),
-    ...(data.odometerRecords ?? [])
-  ].reduce((latest, record) => Math.max(latest, Number(record.odometerKm) || 0), 0);
+  latestOdometerFrom(buildActivities({ ...emptyData, ...data }));
 
 const sanitizeBikeProfile = (bike: BikeProfile): BikeProfile => ({
   ...bike,
@@ -1559,15 +1415,9 @@ const normalizeData = (
       .filter((record) => record.bikeId);
 
   let schedules: ScheduleItem[] = withBikeId(source?.schedules ?? []).map(sanitizeScheduleItem);
-  const scheduleBikeIds = new Set(schedules.map((schedule) => schedule.bikeId).filter(Boolean));
-  if (hydrateMissingSchedules) {
-    bikes.forEach((bike) => {
-      if (!scheduleBikeIds.has(bike.id)) {
-        schedules.push(...schedulesForBike(bike));
-      } else {
-        schedules = applyModelSchedules(schedules, bike);
-      }
-    });
+  // A saved empty list is intentional. Only legacy data without this field needs defaults.
+  if (hydrateMissingSchedules && source?.schedules === undefined) {
+    bikes.forEach((bike) => schedules.push(...schedulesForBike(bike)));
   }
 
   const themeMode: ThemeMode = source?.preferences?.themeMode === "dark" ? "dark" : "light";
@@ -1575,7 +1425,20 @@ const normalizeData = (
     source?.preferences?.textSizeMode === "small" || source?.preferences?.textSizeMode === "large"
       ? source.preferences.textSizeMode
       : "normal";
-  const normalizedSchedules = mergeDuplicateGeneratedSchedules(uniqueSchedules(schedules), bikes);
+  const trash = liveTrash(source?.trash ?? []);
+  const normalizedSchedules = mergeDuplicateGeneratedSchedules(uniqueSchedules(schedules), bikes).filter((schedule) => {
+    const bike = bikes.find((item) => item.id === schedule.bikeId);
+    const invalidDrive = bike && drivetrainForBike(bike) === "cvt" && isGeneratedScheduleForBike(schedule, bike) &&
+      (schedule.category === "체인" || /스프로킷|체인\/대소기어/.test(schedule.title));
+    if (invalidDrive && bike) {
+      const id = "cvt-migration-" + schedule.id;
+      if (!trash.some((entry) => entry.id === id)) trash.push({
+        id, bikeId: bike.id, label: "모델 정정: " + schedule.title, deletedAt: new Date().toISOString(),
+        payload: { bikes: [bike], maintenanceRecords: [], fuelRecords: [], odometerRecords: [], schedules: [schedule] }
+      });
+    }
+    return !invalidDrive;
+  });
   const scheduleIds = new Set(normalizedSchedules.map((schedule) => schedule.id));
   const dismissedAlertKeys = Array.from(
     new Set(
@@ -1597,10 +1460,18 @@ const normalizeData = (
     dismissedAlertKeys,
     preferences: {
       themeMode,
-      textSizeMode
+      textSizeMode,
+      remindersEnabled: source?.preferences?.remindersEnabled === true
     },
-    handoverSession: normalizeHandoverSession(source?.handoverSession)
+    handoverSession: normalizeHandoverSession(source?.handoverSession),
+    trash
   };
+};
+
+const parseStoredData = (raw: string): AppData => {
+  const value: unknown = JSON.parse(raw);
+  assertAppData(value);
+  return normalizeData(value as Partial<AppData>);
 };
 
 const normalizeMaintenanceHandoverData = (
@@ -1624,7 +1495,8 @@ const normalizeMaintenanceHandoverData = (
     .filter((record) => record.bikeId);
   const currentOdometerKm = Math.max(
     0,
-    Number(source?.currentOdometerKm) || maintenanceRecords.reduce((latest, record) => Math.max(latest, record.odometerKm), 0)
+    Number.isFinite(source?.currentOdometerKm) ? Number(source?.currentOdometerKm)
+      : maintenanceRecords.reduce((latest, record) => Math.max(latest, record.odometerKm), 0)
   );
 
   return {
@@ -1679,9 +1551,14 @@ const mergeImportedMaintenanceData = (current: AppData, imported: MaintenanceHan
         ...imported.maintenanceRecords
       ],
       fuelRecords: current.fuelRecords,
-      odometerRecords: current.odometerRecords,
-      schedules: current.schedules,
-      handoverSession: null
+      odometerRecords: [
+        ...current.odometerRecords.filter((record) => !importedBikeIds.has(record.bikeId ?? "")),
+        { id: `handover-odo-${imported.code}`, bikeId: imported.activeBikeId ?? undefined,
+          date: todayIso(), updatedAt: new Date().toISOString(), odometerKm: imported.currentOdometerKm, memo: "인계 시 주행거리" }
+      ],
+      schedules: [...current.schedules,
+        ...imported.bikes.filter((bike) => !current.bikes.some((item) => item.id === bike.id)).flatMap(schedulesForBike)],
+      handoverSession: current.handoverSession
     },
     { hydrateMissingSchedules: false }
   );
@@ -1704,8 +1581,91 @@ const removeBikeFromData = (current: AppData, targetBikeId?: string | null): App
     fuelRecords: current.fuelRecords.filter((record) => record.bikeId !== targetBikeId),
     odometerRecords: current.odometerRecords.filter((record) => record.bikeId !== targetBikeId),
     schedules: current.schedules.filter((schedule) => schedule.bikeId !== targetBikeId),
-    handoverSession: null
+    handoverSession: current.handoverSession?.bikeId === targetBikeId ? null : current.handoverSession
   });
+};
+
+const liveTrash = (entries: TrashEntry[], now = Date.now()) =>
+  entries.filter((entry) => Date.parse(entry.deletedAt) + 30 * MS_PER_DAY > now);
+
+const bikeLockedForHandover = (data: AppData, bikeId?: string | null) => Boolean(bikeId &&
+  data.handoverSession?.bikeId === bikeId &&
+  (data.handoverSession.role === "seller" || data.handoverSession.receivedLocally));
+
+const dataForBike = (data: AppData, bikeId: string): AppData => ({ ...data,
+  bike: data.bikes.find((bike) => bike.id === bikeId) ?? null, bikes: data.bikes.filter((bike) => bike.id === bikeId), activeBikeId: bikeId,
+  maintenanceRecords: data.maintenanceRecords.filter((item) => item.bikeId === bikeId),
+  fuelRecords: data.fuelRecords.filter((item) => item.bikeId === bikeId),
+  odometerRecords: data.odometerRecords.filter((item) => item.bikeId === bikeId),
+  schedules: data.schedules.filter((item) => item.bikeId === bikeId) });
+
+const protectHandover = (current: AppData, next: AppData): AppData => {
+  const bikeId = current.handoverSession?.bikeId;
+  if (bikeId && bikeLockedForHandover(current, bikeId)) {
+    const content = (data: AppData) => {
+      const selected = dataForBike(data, bikeId);
+      return JSON.stringify([selected.bike, selected.maintenanceRecords, selected.fuelRecords, selected.odometerRecords, selected.schedules]);
+    };
+    if (content(current) !== content(next)) throw new Error("인계 진행 중인 바이크입니다. 인계를 취소한 뒤 기록을 변경해주세요.");
+  }
+  return next;
+};
+
+const handoverContentKey = (data: MaintenanceHandoverData) => JSON.stringify([
+  data.bike && [data.bike.id, data.bike.manufacturer, data.bike.model, data.bike.year, data.bike.plate, data.bike.frameNo],
+  data.currentOdometerKm,
+  [...data.maintenanceRecords].sort((a, b) => a.id.localeCompare(b.id)).map((record) =>
+    [record.id, record.date, record.odometerKm, record.category, record.title, record.shop, record.costKrw, record.memo, record.scheduleId])
+]);
+
+const archiveRecords = (current: AppData, key: "maintenanceRecords" | "fuelRecords" | "odometerRecords" | "schedules", id: string): AppData => {
+  const record = current[key].find((item) => item.id === id);
+  const bike = current.bikes.find((item) => item.id === record?.bikeId);
+  if (!record || !bike) throw new Error("삭제할 기록을 찾을 수 없습니다.");
+  if (bikeLockedForHandover(current, bike.id)) throw new Error("인계를 취소한 뒤 기록을 변경해주세요.");
+  const payload: TrashPayload = { bikes: [bike], maintenanceRecords: [], fuelRecords: [], odometerRecords: [], schedules: [] };
+  Object.assign(payload, { [key]: [record] });
+  const label = "title" in record ? record.title : "station" in record ? record.station : formatKm(record.odometerKm);
+  return { ...current, [key]: current[key].filter((item) => item.id !== id),
+    trash: [{ id: newId("trash"), bikeId: bike.id, label, deletedAt: new Date().toISOString(), payload }, ...liveTrash(current.trash ?? [])] };
+};
+
+const archiveBike = (current: AppData, bikeId: string, completedTransfer = false): AppData => {
+  const bike = current.bikes.find((item) => item.id === bikeId);
+  if (!bike) return current;
+  if (!completedTransfer && bikeLockedForHandover(current, bikeId)) throw new Error("인계를 취소한 뒤 바이크를 삭제해주세요.");
+  const payload: TrashPayload = { bikes: [bike],
+    maintenanceRecords: current.maintenanceRecords.filter((item) => item.bikeId === bikeId),
+    fuelRecords: current.fuelRecords.filter((item) => item.bikeId === bikeId),
+    odometerRecords: current.odometerRecords.filter((item) => item.bikeId === bikeId),
+    schedules: current.schedules.filter((item) => item.bikeId === bikeId) };
+  return { ...removeBikeFromData(current, bikeId),
+    trash: [{ id: newId("trash-bike"), bikeId, label: (completedTransfer ? "인계 완료: " : "바이크: ") + bike.model,
+      deletedAt: new Date().toISOString(), payload }, ...liveTrash(current.trash ?? [])] };
+};
+
+const restoreTrash = (current: AppData, id: string): AppData => {
+  const entry = liveTrash(current.trash ?? []).find((item) => item.id === id);
+  if (!entry) throw new Error("복원 가능한 기간이 지났거나 이미 복원한 항목입니다.");
+  if (bikeLockedForHandover(current, entry.bikeId)) throw new Error("인계를 취소한 뒤 기록을 복원해주세요.");
+  const merge = <T extends { id: string }>(existing: T[], incoming: T[]): T[] => {
+    for (const item of incoming) {
+      const conflict = existing.find((record) => record.id === item.id);
+      if (conflict && JSON.stringify(conflict) !== JSON.stringify(item)) throw new Error("같은 ID의 수정된 기록이 있습니다. 현재 기록은 덮어쓰지 않았습니다.");
+    }
+    return [...incoming.filter((item) => !existing.some((record) => record.id === item.id)), ...existing];
+  };
+  // Restoring an old generated schedule turns it into an explicit user choice.
+  const schedules = entry.payload.schedules.map((item) => entry.id.startsWith("cvt-migration-")
+    ? { ...item, id: "restored-" + item.id } : item);
+  const bikes = [...current.bikes, ...entry.payload.bikes.filter((bike) => !current.bikes.some((item) => item.id === bike.id))];
+  return normalizeData({ ...current, bikes, activeBikeId: current.activeBikeId ?? entry.bikeId,
+    maintenanceRecords: merge(current.maintenanceRecords, entry.payload.maintenanceRecords),
+    fuelRecords: merge(current.fuelRecords, entry.payload.fuelRecords),
+    odometerRecords: merge(current.odometerRecords, entry.payload.odometerRecords),
+    schedules: merge(current.schedules, schedules),
+    dismissedAlertKeys: current.dismissedAlertKeys.filter((key) => !schedules.some((item) => key.startsWith(item.id + ":"))),
+    trash: liveTrash(current.trash).filter((item) => item.id !== id) });
 };
 
 const parseDate = (date: string) => {
@@ -1729,62 +1689,71 @@ const buildActivities = (data: AppData): OdometerActivity[] =>
       date: record.date,
       odometerKm: record.odometerKm,
       source: "정비" as const,
-      title: record.title
+      title: record.title,
+      updatedAt: record.odometerUpdatedAt ?? record.updatedAt
     })),
     ...data.fuelRecords.map((record) => ({
       id: record.id,
       date: record.date,
       odometerKm: record.odometerKm,
       source: "주유" as const,
-      title: record.station
+      title: record.station,
+      updatedAt: record.odometerUpdatedAt ?? record.updatedAt
     })),
     ...data.odometerRecords.map((record) => ({
       id: record.id,
       date: record.date,
       odometerKm: record.odometerKm,
       source: "키로수" as const,
-      title: "현재 키로수 입력"
+      title: "현재 키로수 입력",
+      updatedAt: record.odometerUpdatedAt ?? record.updatedAt
     }))
-  ].sort((a, b) => parseDate(b.date) - parseDate(a.date) || b.odometerKm - a.odometerKm);
+  ].filter((record) => Number.isFinite(record.odometerKm))
+    .sort((a, b) => parseDate(b.date) - parseDate(a.date) ||
+      (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "") || b.odometerKm - a.odometerKm);
 
 const latestOdometerFrom = (activities: OdometerActivity[]) =>
-  activities.reduce((latest, activity) => Math.max(latest, activity.odometerKm), 0);
+  activities[0]?.odometerKm ?? 0;
 
 const buildScheduleAlerts = (
   schedules: ScheduleItem[],
   maintenanceRecords: MaintenanceRecord[],
-  latestOdometer: number
+  latestOdometer: number,
+  today = todayIso(),
+  bikes: BikeProfile[] = []
 ): MaintenanceAlert[] =>
-  schedules
-    .map((schedule) => {
-      const matched = maintenanceRecords
-        .filter(
-          (record) =>
-            record.category === schedule.category ||
-            record.title.includes(schedule.title) ||
-            schedule.title.includes(record.category)
-        )
-        .sort((a, b) => b.odometerKm - a.odometerKm)[0];
-      const lastServiceKm = matched?.odometerKm ?? null;
-      const nextDueKm = lastServiceKm
-        ? lastServiceKm + schedule.intervalKm
-        : schedule.intervalKm;
-      const dueInKm = nextDueKm - latestOdometer;
-      const status: MaintenanceAlert["status"] =
-        dueInKm <= 0 ? "overdue" : dueInKm <= schedule.warningKm ? "soon" : "upcoming";
+  schedules.map((schedule) => {
+    const matched = maintenanceRecords.filter((record) =>
+      (!record.bikeId || !schedule.bikeId || record.bikeId === schedule.bikeId) &&
+      (record.scheduleId === null ? false : record.scheduleId !== undefined
+        ? record.scheduleId === schedule.id
+        : record.title.replace(/\s+/g, "") === schedule.title.replace(/\s+/g, ""))
+    ).sort((a, b) => parseDate(b.date) - parseDate(a.date) ||
+      (b.odometerUpdatedAt ?? b.updatedAt ?? "").localeCompare(a.odometerUpdatedAt ?? a.updatedAt ?? "") ||
+      b.odometerKm - a.odometerKm)[0];
+    const lastServiceKm = matched?.odometerKm ?? null;
+    const nextDueKm = schedule.intervalKm > 0 ? (lastServiceKm ?? 0) + schedule.intervalKm : Infinity;
+    const dueInKm = nextDueKm - latestOdometer;
+    const baseline = matched?.date ?? schedule.baselineDate ?? bikes.find((bike) => bike.id === schedule.bikeId)?.createdAt ?? today;
+    const nextDueDate = schedule.intervalMonths ? addCalendarMonths(baseline, schedule.intervalMonths) : null;
+    const dueInDays = nextDueDate ? Math.round((parseDate(nextDueDate) - parseDate(today)) / MS_PER_DAY) : null;
+    const status: MaintenanceAlert["status"] = dueInKm <= 0 || (dueInDays !== null && dueInDays <= 0)
+      ? "overdue" : dueInKm <= schedule.warningKm || (dueInDays !== null && dueInDays <= 14) ? "soon" : "upcoming";
+    return { ...schedule, lastServiceKm, lastServiceDate: matched?.date ?? null, nextDueKm, dueInKm, nextDueDate, dueInDays, status };
+  }).sort((a, b) => {
+    const rank = { overdue: 0, soon: 1, upcoming: 2 };
+    return rank[a.status] - rank[b.status] ||
+      Math.min(a.dueInKm / (a.intervalKm || Infinity), a.dueInDays === null ? Infinity : a.dueInDays / ((a.intervalMonths ?? 1) * 30)) -
+      Math.min(b.dueInKm / (b.intervalKm || Infinity), b.dueInDays === null ? Infinity : b.dueInDays / ((b.intervalMonths ?? 1) * 30));
+  });
 
-      return {
-        ...schedule,
-        lastServiceKm,
-        nextDueKm,
-        dueInKm,
-        status
-      };
-    })
-    .sort((a, b) => a.dueInKm - b.dueInKm);
+const alertDueText = (alert: MaintenanceAlert) => [
+  Number.isFinite(alert.dueInKm) ? formatKm(Math.abs(alert.dueInKm)) + (alert.dueInKm <= 0 ? " 지남" : " 남음") : "",
+  alert.dueInDays === null ? "" : alert.dueInDays < 0 ? Math.abs(alert.dueInDays) + "일 지남" : alert.dueInDays === 0 ? "오늘 예정" : alert.dueInDays + "일 남음"
+].filter(Boolean).join(" · ");
 
-const maintenanceAlertDismissKey = (alert: Pick<MaintenanceAlert, "id" | "nextDueKm" | "status">) =>
-  `${alert.id}:${alert.nextDueKm}:${alert.status}`;
+const maintenanceAlertDismissKey = (alert: Pick<MaintenanceAlert, "id" | "nextDueKm" | "status"> & { nextDueDate?: string | null }) =>
+  [alert.id, alert.nextDueKm, alert.status, ...(alert.nextDueDate ? [alert.nextDueDate] : [])].join(":");
 
 const textScaleFor = (mode: TextSizeMode) => {
   if (mode === "small") return 0.92;
@@ -2078,11 +2047,23 @@ const makeThemeStyles = (themeMode: ThemeMode, textSizeMode: TextSizeMode) => {
 type ThemeStyles = ReturnType<typeof makeThemeStyles>;
 
 export default function App() {
-  const [data, setData] = useState<AppData>(emptyData);
-  const [isHydrated, setIsHydrated] = useState(false);
+  const storage = usePersistentData<AppData>(STORAGE_KEY, emptyData, parseStoredData);
+  const { data, commit: commitData, ready: isHydrated } = storage;
+  const [dataBusy, setDataBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [undoId, setUndoId] = useState<string | null>(null);
+  const [restorePreview, setRestorePreview] = useState<{ data: AppData; title: string; trashId?: string } | null>(null);
+  const [privacyOpen, setPrivacyOpen] = useState(false);
+  const [handoverEntryOpen, setHandoverEntryOpen] = useState(false);
+  const [odometerHistoryOpen, setOdometerHistoryOpen] = useState(false);
+  const [odometerEditTarget, setOdometerEditTarget] = useState<OdometerRecord | null>(null);
+  const handoverBusy = useRef(false);
+  const [handoverWorking, setHandoverWorking] = useState(false);
+  const [clockTick, setClockTick] = useState(0);
   const [activeTab, setActiveTab] = useState<TabKey>("overview");
   const [maintenanceOpen, setMaintenanceOpen] = useState(false);
-  const [maintenanceTemplate, setMaintenanceTemplate] = useState<Pick<ScheduleItem, "title" | "category" | "memo"> | null>(null);
+  const [maintenanceTemplate, setMaintenanceTemplate] = useState<ScheduleItem | null>(null);
   const [maintenanceEditTarget, setMaintenanceEditTarget] = useState<MaintenanceRecord | null>(null);
   const [fuelOpen, setFuelOpen] = useState(false);
   const [fuelEditTarget, setFuelEditTarget] = useState<FuelRecord | null>(null);
@@ -2095,7 +2076,11 @@ export default function App() {
   const [importText, setImportText] = useState("");
   const [handoverStatus, setHandoverStatus] = useState("");
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
-  const today = useMemo(() => todayIso(), []);
+  const setData = (update: React.SetStateAction<AppData>) => {
+    void commitData((current) => protectHandover(current, typeof update === "function" ? update(current) : update))
+      .catch((error) => setNotice(error instanceof Error ? error.message : "기록을 저장하지 못했습니다."));
+  };
+  const today = useMemo(() => todayIso(), [clockTick]);
   const preferences = data.preferences ?? emptyData.preferences;
   const themeStyles = useMemo(
     () => makeThemeStyles(preferences.themeMode, preferences.textSizeMode),
@@ -2137,8 +2122,8 @@ export default function App() {
       .map((record) => record.station.trim())
       .find((station) => station && station !== "주유 기록") ?? "";
   const rawAlerts = useMemo(
-    () => buildScheduleAlerts(activeData.schedules, activeData.maintenanceRecords, latestOdometer),
-    [activeData.maintenanceRecords, activeData.schedules, latestOdometer]
+    () => buildScheduleAlerts(activeData.schedules, activeData.maintenanceRecords, latestOdometer, today, activeData.bikes),
+    [activeData.maintenanceRecords, activeData.schedules, latestOdometer, today, activeData.bikes]
   );
   const dismissedAlertKeySet = useMemo(
     () => new Set(data.dismissedAlertKeys ?? []),
@@ -2149,7 +2134,7 @@ export default function App() {
     [dismissedAlertKeySet, rawAlerts]
   );
 
-  const openMaintenanceModal = (template?: Pick<ScheduleItem, "title" | "category" | "memo"> | null) => {
+  const openMaintenanceModal = (template?: ScheduleItem | null) => {
     setMaintenanceTemplate(template ?? null);
     setMaintenanceEditTarget(null);
     setMaintenanceOpen(true);
@@ -2172,23 +2157,111 @@ export default function App() {
   };
 
   useEffect(() => {
-    AsyncStorage.getItem(STORAGE_KEY)
-      .then((saved) => {
-        if (saved) {
-          const parsed = JSON.parse(saved) as AppData;
-          setData(normalizeData(parsed));
-        }
-      })
-      .catch(() => Alert.alert("저장소 오류", "저장된 데이터를 불러오지 못했습니다."))
-      .finally(() => setIsHydrated(true));
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active") setClockTick((value) => value + 1);
+    });
+    const timer = setInterval(() => setClockTick((value) => value + 1), 60000);
+    return () => { subscription.remove(); clearInterval(timer); };
   }, []);
+
+  const reminderBikes = useMemo(() => data.bikes.flatMap((bike) => {
+    const records = buildActivities({
+      ...emptyData,
+      maintenanceRecords: data.maintenanceRecords.filter((item) => item.bikeId === bike.id),
+      fuelRecords: data.fuelRecords.filter((item) => item.bikeId === bike.id),
+      odometerRecords: data.odometerRecords.filter((item) => item.bikeId === bike.id)
+    });
+    const periodAlerts = buildScheduleAlerts(data.schedules.filter((item) => item.bikeId === bike.id),
+      data.maintenanceRecords.filter((item) => item.bikeId === bike.id), latestOdometerFrom(records), today, [bike]);
+    return [{ id: bike.id, name: bike.model, lastDate: records[0]?.date ?? bike.createdAt },
+      ...periodAlerts.filter((alert) => alert.nextDueDate).map((alert) => ({
+        id: `service-${alert.id}`, bikeId: bike.id, name: `${bike.model} · ${alert.title}`, lastDate: alert.nextDueDate!, dueDate: alert.nextDueDate!
+      }))];
+  }), [data.bikes, data.maintenanceRecords, data.fuelRecords, data.odometerRecords, data.schedules, today]);
 
   useEffect(() => {
     if (!isHydrated) return;
-    AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(data)).catch(() =>
-      Alert.alert("저장소 오류", "데이터 저장에 실패했습니다.")
-    );
-  }, [data, isHydrated]);
+    void syncReminders(preferences.remindersEnabled === true, reminderBikes)
+      .catch(() => setNotice("휴대폰 알림 예약에 실패했습니다. 설정에서 알림 권한을 확인해주세요."));
+  }, [isHydrated, preferences.remindersEnabled, reminderBikes, clockTick]);
+
+  const toggleReminders = async (enabled: boolean) => {
+    try {
+      if (enabled && !await requestReminderPermission()) {
+        setNotice("휴대폰 설정에서 Moto Passbook의 알림을 허용해주세요.");
+        return;
+      }
+      await commitData((current) => ({ ...current, preferences: { ...current.preferences, remindersEnabled: enabled } }));
+    } catch { setNotice("알림 설정을 저장하지 못했습니다."); }
+  };
+
+  const exportBackup = async () => {
+    setDataBusy(true);
+    try { await shareBackupFile(encodeBackup(storage.ref.current)); }
+    catch (error) { setNotice(error instanceof Error ? error.message : "백업 파일을 만들지 못했습니다."); }
+    finally { setDataBusy(false); }
+  };
+
+  const importBackup = async () => {
+    setDataBusy(true);
+    try {
+      if (storage.ref.current.handoverSession) throw new Error("진행 중인 인계를 먼저 완료하거나 취소해주세요.");
+      const contents = await readBackupFile();
+      if (contents !== null) setRestorePreview({ data: normalizeData(decodeBackup(contents) as Partial<AppData>), title: "백업 복원 미리보기" });
+    } catch (error) { setNotice(error instanceof Error ? error.message : "백업 파일을 확인해주세요."); }
+    finally { setDataBusy(false); }
+  };
+
+  const recoverPrevious = async () => {
+    try {
+      if (storage.ref.current.handoverSession) throw new Error("진행 중인 인계를 먼저 완료하거나 취소해주세요.");
+      setRestorePreview({ data: { ...await storage.previewPrevious(), handoverSession: null }, title: "이전 기록 복원 미리보기" });
+    } catch (error) { setNotice(error instanceof Error ? error.message : "복원할 기록이 없습니다."); }
+  };
+
+  const applyRestore = async () => {
+    if (!restorePreview || dataBusy) return;
+    setDataBusy(true);
+    try {
+      if (restorePreview.trashId) {
+        await commitData((current) => restoreTrash(current, restorePreview.trashId!));
+      } else {
+        if (storage.ref.current.handoverSession) throw new Error("진행 중인 인계를 먼저 완료하거나 취소해주세요.");
+        await storage.recover(restorePreview.data);
+      }
+      setRestorePreview(null);
+      setUndoId(null);
+      setActiveTab("overview");
+      setNotice("기록을 복원했습니다.");
+    } catch (error) { setNotice(error instanceof Error ? error.message : "복원하지 못했습니다."); }
+    finally { setDataBusy(false); }
+  };
+
+  const previewTrash = (id: string) => {
+    try {
+      const restored = restoreTrash(storage.ref.current, id);
+      setTrashOpen(false);
+      setRestorePreview({ data: restored, title: "휴지통 복원 미리보기", trashId: id });
+    } catch (error) { setNotice(error instanceof Error ? error.message : "복원하지 못했습니다."); }
+  };
+
+  const undoDelete = async () => {
+    if (!undoId) return;
+    try { await commitData((current) => restoreTrash(current, undoId)); setUndoId(null); }
+    catch (error) { setNotice(error instanceof Error ? error.message : "삭제를 취소하지 못했습니다."); }
+  };
+
+  const moveToTrash = async (update: (current: AppData) => AppData) => {
+    const next = await commitData((current) => protectHandover(current, update(current)));
+    setUndoId(next.trash[0]?.id ?? null);
+  };
+
+  useEffect(() => {
+    if (!isHydrated) return;
+    if (liveTrash(data.trash).length !== data.trash.length) {
+      setData((current) => ({ ...current, trash: liveTrash(current.trash) }));
+    }
+  }, [isHydrated, data.trash, clockTick]);
 
   const confirmAction = (
     title: string,
@@ -2201,9 +2274,11 @@ export default function App() {
       setConfirmRequest({ title, message, confirmText, confirmVariant, onConfirm });
       return;
     }
-    Alert.alert(title, message, [
+    showAlert(title, message, [
       { text: "취소", style: "cancel" },
-      { text: confirmText, style: confirmVariant === "danger" ? "destructive" : "default", onPress: onConfirm }
+      { text: confirmText, style: confirmVariant === "danger" ? "destructive" : "default", onPress: () => {
+        void Promise.resolve(onConfirm()).catch((error) => setNotice(error instanceof Error ? error.message : "작업을 완료하지 못했습니다."));
+      } }
     ]);
   };
 
@@ -2264,8 +2339,9 @@ export default function App() {
     const targetBikeId = typeof bikeId === "string" ? bikeId : activeBikeId;
     const targetBike = data.bikes.find((bike) => bike.id === targetBikeId) ?? activeBike;
     if (!targetBikeId || !targetBike) return;
-    confirmDestructive("바이크 삭제", `${targetBike.model} 기록을 이 기기에서 삭제할까요?`, () => {
-      setData((current) => removeBikeFromData(current, targetBikeId));
+    confirmDestructive("바이크 삭제", `${targetBike.model} 기록을 휴지통으로 옮길까요? 30일 동안 복원할 수 있습니다.`, async () => {
+      await moveToTrash((current) => archiveBike(current, targetBikeId));
+      setBikeEditOpen(false);
       setActiveTab("overview");
       setTransferText("");
       setHandoverStatus("");
@@ -2329,34 +2405,32 @@ export default function App() {
       odometerRecords: [{ ...record, bikeId: activeBikeId }, ...current.odometerRecords]
     }));
     setOdometerOpen(false);
-    setActiveTab("maintenance");
+    setOdometerEditTarget(null);
+    setActiveTab("overview");
+  };
+
+  const updateOdometer = (record: OdometerRecord) => {
+    setData((current) => ({ ...current,
+      odometerRecords: current.odometerRecords.map((item) => item.id === record.id ? { ...record, bikeId: item.bikeId } : item)
+    }));
+    setOdometerOpen(false);
+    setOdometerEditTarget(null);
+    setOdometerHistoryOpen(true);
   };
 
   const deleteMaintenance = (record: MaintenanceRecord) => {
-    confirmDestructive("정비 기록 삭제", `${record.title} 기록을 삭제할까요?`, () => {
-      setData((current) => ({
-        ...current,
-        maintenanceRecords: current.maintenanceRecords.filter((item) => item.id !== record.id)
-      }));
-    });
+    confirmDestructive("기록 삭제", `${record.title} 기록을 휴지통으로 옮길까요?`, () =>
+      moveToTrash((current) => archiveRecords(current, "maintenanceRecords", record.id)));
   };
 
   const deleteFuel = (record: FuelRecord) => {
-    confirmDestructive("주유 기록 삭제", `${record.station} 기록을 삭제할까요?`, () => {
-      setData((current) => ({
-        ...current,
-        fuelRecords: current.fuelRecords.filter((item) => item.id !== record.id)
-      }));
-    });
+    confirmDestructive("기록 삭제", `${record.station} 기록을 휴지통으로 옮길까요?`, () =>
+      moveToTrash((current) => archiveRecords(current, "fuelRecords", record.id)));
   };
 
   const deleteOdometer = (record: OdometerRecord) => {
-    confirmDestructive("키로수 기록 삭제", `${formatKm(record.odometerKm)} 기록을 삭제할까요?`, () => {
-      setData((current) => ({
-        ...current,
-        odometerRecords: current.odometerRecords.filter((item) => item.id !== record.id)
-      }));
-    });
+    confirmDestructive("기록 삭제", `${formatKm(record.odometerKm)} 기록을 휴지통으로 옮길까요?`, () =>
+      moveToTrash((current) => archiveRecords(current, "odometerRecords", record.id)));
   };
 
   const addSchedule = (schedule: ScheduleItem) => {
@@ -2385,12 +2459,10 @@ export default function App() {
   };
 
   const deleteSchedule = (schedule: ScheduleItem) => {
-    confirmDestructive("정비주기 삭제", `${schedule.title} 주기를 삭제할까요?`, () => {
-      setData((current) => ({
-        ...current,
-        schedules: current.schedules.filter((item) => item.id !== schedule.id),
-        dismissedAlertKeys: (current.dismissedAlertKeys ?? []).filter((key) => !key.startsWith(`${schedule.id}:`))
-      }));
+    confirmDestructive("정비주기 삭제", `${schedule.title} 주기를 휴지통으로 옮길까요?`, async () => {
+      await moveToTrash((current) => archiveRecords(current, "schedules", schedule.id));
+      setScheduleOpen(false);
+      setScheduleEditTarget(null);
     });
   };
 
@@ -2421,261 +2493,165 @@ export default function App() {
     );
   };
 
-  const generateTransfer = async () => {
-    try {
-      const code = newHandoverCode();
-      const ownerToken = newHandoverOwnerToken();
-      const handoverData = buildMaintenanceHandoverData(activeData, code, ownerToken, "waiting");
-      if (hasAdminHandoverCloud()) {
-        const cloudCode = await uploadMaintenanceHandoverToCloud(code, handoverData);
-        setTransferText(cloudCode);
-        setData((current) => ({
-          ...current,
-          handoverSession: {
-            role: "seller",
-            code: cloudCode,
-            ownerToken,
-            bikeId: activeBikeId,
-            status: "waiting",
-            createdAt: handoverData.createdAt ?? new Date().toISOString(),
-            expiresAt: handoverData.expiresAt ?? handoverExpiresAt()
-          }
-        }));
-        setHandoverStatus("인계 대기 중 · 구매자가 요청하면 판매자 승인 버튼이 표시됩니다.");
-      } else {
-        await writeStoredMaintenanceHandover(code, handoverData);
-        setData((current) => ({
-          ...current,
-          handoverSession: {
-            role: "seller",
-            code,
-            ownerToken,
-            bikeId: activeBikeId,
-            status: "waiting",
-            createdAt: handoverData.createdAt ?? new Date().toISOString(),
-            expiresAt: handoverData.expiresAt ?? handoverExpiresAt()
-          }
-        }));
-        setTransferText(code);
-        setHandoverStatus("인계 대기 중 · 관리자 클라우드 API 미설정 상태에서는 현재 기기에서만 흐름을 테스트할 수 있습니다.");
-      }
-    } catch (error) {
-      Alert.alert("인계 코드", error instanceof Error ? error.message : "인계 코드를 생성하지 못했습니다.");
-    }
+  const runHandover = async (action: () => Promise<void>) => {
+    if (handoverBusy.current) return;
+    handoverBusy.current = true;
+    setHandoverWorking(true);
+    try { await action(); }
+    catch (error) { setHandoverStatus(error instanceof Error ? error.message : "인계 연결에 실패했습니다. 다시 시도해주세요."); }
+    finally { handoverBusy.current = false; setHandoverWorking(false); }
   };
 
-  const importTransfer = async () => {
-    try {
-      const code = normalizeHandoverCode(importText);
-      if (code.length !== 12) {
-        Alert.alert("인계 코드 확인", "12자리 인계 코드를 입력해주세요.");
-        return;
-      }
-      const imported = await loadMaintenanceHandover(code);
-      if (isIsoExpired(imported.expiresAt) || imported.status === "expired") {
-        await deleteMaintenanceHandover(code, imported.ownerToken);
-        setHandoverStatus("48시간이 지나 인계 데이터가 삭제되었습니다. 판매자에게 새 코드를 요청해주세요.");
-        Alert.alert("인계 코드 만료", "48시간이 지나 클라우드 인계 데이터가 삭제되었습니다.");
-        return;
-      }
-      if (!imported.bikes.length) {
-        Alert.alert("인계 데이터 확인", "Moto Passbook 인계 데이터 형식이 아닙니다.");
-        return;
-      }
-      if (imported.status === "waiting") {
-        const requestedAt = new Date().toISOString();
-        await updateMaintenanceHandover(code, {
-          ...imported,
-          status: "buyer_requested",
-          buyerRequestedAt: requestedAt
-        });
-        setData((current) => ({
-          ...current,
-          handoverSession: {
-            role: "buyer",
-            code,
-            bikeId: imported.activeBikeId,
-            status: "buyer_requested",
-            createdAt: imported.createdAt ?? requestedAt,
-            expiresAt: imported.expiresAt ?? handoverExpiresAt(),
-            updatedAt: requestedAt
-          }
-        }));
-        setHandoverStatus("판매자에게 인계 승인 요청을 보냈습니다. 판매자가 승인하면 이 버튼으로 수신할 수 있습니다.");
-        return;
-      }
-      if (imported.status === "buyer_requested") {
-        setData((current) => ({
-          ...current,
-          handoverSession: {
-            role: "buyer",
-            code,
-            bikeId: imported.activeBikeId,
-            status: "buyer_requested",
-            createdAt: imported.createdAt ?? new Date().toISOString(),
-            expiresAt: imported.expiresAt ?? handoverExpiresAt(),
-            updatedAt: imported.buyerRequestedAt
-          }
-        }));
-        setHandoverStatus("판매자 승인 대기 중입니다. 승인 후 다시 가져오기를 눌러주세요.");
-        return;
-      }
-      if (imported.status !== "seller_approved") {
-        setHandoverStatus("아직 수신할 수 없는 인계 상태입니다.");
-        return;
-      }
-      setData((current) => mergeImportedMaintenanceData(current, imported));
-      await updateMaintenanceHandover(code, {
-        ...imported,
-        status: "completed",
-        completedAt: new Date().toISOString()
-      });
-      setImportText("");
-      setTransferText("");
-      setHandoverStatus("인계 데이터를 수신했습니다. 판매자 앱에서는 이 바이크 데이터가 자동 삭제됩니다.");
-      setActiveTab("overview");
-    } catch (error) {
-      Alert.alert("인계 코드 확인", error instanceof Error ? error.message : "인계 데이터를 읽을 수 없습니다.");
+  const generateTransfer = async () => runHandover(async () => {
+    if (!activeBike || !handoverConfigured) return;
+    const existing = storage.ref.current.handoverSession;
+    if (existing?.code) { setHandoverStatus("진행 중인 인계를 먼저 완료하거나 취소해주세요."); return; }
+    if (existing && existing.bikeId !== activeBike.id) {
+      throw new Error("인계를 시작한 바이크로 돌아가서 재시도하거나 기존 인계를 취소해주세요.");
     }
+    const token = existing?.ownerToken ?? newAccessToken();
+    const session: HandoverSession = { role: "seller", code: "", ownerToken: token,
+      bikeId: activeBike.id, status: "waiting", createdAt: new Date().toISOString(), expiresAt: handoverExpiresAt() };
+    await commitData((current) => ({ ...current, handoverSession: session }));
+    const response = await handoverClient.create(buildMaintenanceHandoverData(dataForBike(storage.ref.current, activeBike.id)), token);
+    await commitData((current) => ({ ...current, handoverSession: {
+      ...session, code: response.code, status: response.status, createdAt: response.createdAt, expiresAt: response.expiresAt
+    } }));
+    setTransferText(response.code);
+    setHandoverStatus("구매자가 요청하면 승인할 수 있습니다.");
+  });
+
+  const receiveHandover = async (session: HandoverSession, response: HandoverResponse<MaintenanceHandoverData>) => {
+    if (!session.buyerToken) throw new Error("구매자 접근 정보를 확인해주세요.");
+    if (!session.receivedLocally) {
+      if (!response.data) throw new Error("승인된 정비 이력을 불러오지 못했습니다.");
+      assertAppData({ ...emptyData, ...response.data, fuelRecords: [], odometerRecords: [], schedules: [] });
+      if (!Number.isFinite(response.data.currentOdometerKm) || response.data.currentOdometerKm < 0) {
+        throw new Error("인계 주행거리가 올바르지 않습니다.");
+      }
+      const imported = normalizeMaintenanceHandoverData({ ...response.data, code: session.code });
+      // The server must not acknowledge completion until the buyer's records are durable.
+      await commitData((current) => {
+        if (current.handoverSession?.code !== session.code) throw new Error("인계가 변경되었습니다.");
+        return { ...mergeImportedMaintenanceData(current, imported),
+          handoverSession: { ...session, bikeId: imported.activeBikeId, receivedLocally: true, status: "seller_approved" } };
+      });
+    } else {
+      await storage.retrySave();
+    }
+    await handoverClient.complete(session.code, session.buyerToken);
+    await commitData((current) => ({ ...current, handoverSession: null }));
+    setImportText("");
+    setHandoverEntryOpen(false);
+    setHandoverStatus("정비 이력을 저장했습니다. 차량 인계가 완료되었습니다.");
+    setActiveTab("overview");
   };
+
+  const importTransfer = async () => runHandover(async () => {
+    const code = normalizeHandoverCode(importText || storage.ref.current.handoverSession?.code || "");
+    if (code.length !== 12) throw new Error("12자리 인계 코드를 입력해주세요.");
+    const existing = storage.ref.current.handoverSession;
+    if (existing && (existing.role !== "buyer" || existing.code !== code)) {
+      throw new Error("진행 중인 인계를 먼저 완료하거나 취소해주세요.");
+    }
+    const token = existing?.buyerToken ?? newAccessToken();
+    const session: HandoverSession = existing ?? { role: "buyer", code, buyerToken: token,
+      status: "buyer_requested", createdAt: new Date().toISOString(), expiresAt: handoverExpiresAt() };
+    await commitData((current) => ({ ...current, handoverSession: session }));
+    let response: HandoverResponse<MaintenanceHandoverData>;
+    try { response = await handoverClient.request<MaintenanceHandoverData>(code, token); }
+    catch (error) {
+      if (!existing && error instanceof HandoverError && [403, 404, 409].includes(error.status)) {
+        await commitData((current) => ({ ...current, handoverSession: null }));
+      }
+      throw error;
+    }
+    const nextSession = { ...session, status: response.status, expiresAt: response.expiresAt, createdAt: response.createdAt };
+    await commitData((current) => ({ ...current, handoverSession: nextSession }));
+    if (response.status === "seller_approved" || response.status === "completed") {
+      await receiveHandover(nextSession, response);
+    } else {
+      setHandoverStatus("판매자에게 승인 요청을 보냈습니다.");
+    }
+  });
 
   const approveTransfer = () => {
-    const session = data.handoverSession;
-    if (!session || session.role !== "seller" || !session.code) {
-      Alert.alert("인계 승인", "승인할 인계 요청이 없습니다.");
-      return;
-    }
-    if (session.status !== "buyer_requested") {
-      Alert.alert("인계 승인", "구매자가 먼저 인계 요청을 보내야 승인할 수 있습니다.");
-      return;
-    }
-    confirmAction(
-      "인계 승인",
-      "승인하면 구매자가 정비 이력을 수신할 수 있습니다. 구매자 수신이 완료되면 이 기기의 해당 바이크 데이터가 자동 삭제됩니다.",
-      "승인",
-      "primary",
-      async () => {
-        try {
-          const approvedAt = new Date().toISOString();
-          await updateMaintenanceHandover(
-            session.code,
-            {
-              status: "seller_approved",
-              sellerApprovedAt: approvedAt
-            },
-            session.ownerToken
-          );
-          setData((current) => ({
-            ...current,
-            handoverSession: current.handoverSession
-              ? { ...current.handoverSession, status: "seller_approved", updatedAt: approvedAt }
-              : current.handoverSession
-          }));
-          setHandoverStatus("판매자 승인 완료 · 구매자가 수신하면 이 기기에서 해당 바이크가 삭제됩니다.");
-        } catch (error) {
-          Alert.alert("인계 승인", error instanceof Error ? error.message : "인계 승인을 저장하지 못했습니다.");
+    const session = storage.ref.current.handoverSession;
+    if (!session?.ownerToken || session.role !== "seller") return;
+    confirmAction("차량 인계 승인", "요청한 구매자에게 바이크 정보와 정비 이력을 전달할까요? 구매자 저장이 완료되면 이 기기의 해당 바이크는 30일 휴지통으로 이동합니다.",
+      "승인", "primary", () => runHandover(async () => {
+        const remote = await handoverClient.get<MaintenanceHandoverData>(session.code, session.ownerToken!);
+        if (!remote.data || !session.bikeId || handoverContentKey(remote.data) !==
+            handoverContentKey(buildMaintenanceHandoverData(dataForBike(storage.ref.current, session.bikeId)))) {
+          throw new Error("코드 생성 후 기록이 변경되었습니다. 인계를 취소하고 새 코드를 생성해주세요.");
         }
-      }
-    );
+        const response = await handoverClient.approve(session.code, session.ownerToken!);
+        await commitData((current) => ({ ...current, handoverSession: { ...session, status: response.status } }));
+        setHandoverStatus("승인했습니다. 구매자 기기에 저장될 때까지 기다려주세요.");
+      }));
+  };
+
+  const cancelTransfer = () => {
+    const session = storage.ref.current.handoverSession;
+    if (!session) return;
+    confirmAction("인계 취소", "진행 중인 인계를 취소할까요? 이 기기의 바이크 기록은 유지됩니다.",
+      "인계 취소", "danger", () => runHandover(async () => {
+        if (session.role === "seller" && session.code && session.ownerToken) {
+          try { await handoverClient.cancel(session.code, session.ownerToken); }
+          catch (error) { if (!(error instanceof HandoverError && error.status === 404)) throw error; }
+        } else if (session.role === "buyer" && session.buyerToken) {
+          await handoverClient.withdraw(session.code, session.buyerToken);
+        }
+        await commitData((current) => ({ ...current, handoverSession: null }));
+        setTransferText(""); setImportText(""); setHandoverStatus("인계를 취소했습니다.");
+      }));
   };
 
   useEffect(() => {
-    const session = data.handoverSession;
-    if (!isHydrated || !session || !session.code || session.status === "completed") return;
-
+    if (!isHydrated || !handoverConfigured || !data.handoverSession?.code) return;
     let cancelled = false;
-    const syncHandoverSession = async () => {
-      try {
-        if (isIsoExpired(session.expiresAt) || session.status === "expired") {
-          await deleteMaintenanceHandover(session.code, session.ownerToken);
-          if (cancelled) return;
-          setData((current) => ({ ...current, handoverSession: null }));
-          setTransferText("");
-          setHandoverStatus("48시간이 지나 인계 데이터가 클라우드에서 삭제되었습니다.");
-          return;
-        }
-
-        const remote = await loadMaintenanceHandover(session.code);
-        if (cancelled) return;
-
-        if (isIsoExpired(remote.expiresAt) || remote.status === "expired") {
-          await deleteMaintenanceHandover(session.code, session.ownerToken ?? remote.ownerToken);
-          if (cancelled) return;
-          setData((current) => ({ ...current, handoverSession: null }));
-          setTransferText("");
-          setHandoverStatus("48시간이 지나 인계 데이터가 클라우드에서 삭제되었습니다.");
-          return;
-        }
-
-        const remoteStatus = normalizeHandoverStatus(remote.status);
-        if (session.role === "seller") {
-          if (remoteStatus === "buyer_requested" && session.status !== "buyer_requested") {
-            setData((current) => ({
-              ...current,
-              handoverSession: current.handoverSession
-                ? { ...current.handoverSession, status: "buyer_requested", updatedAt: remote.buyerRequestedAt ?? new Date().toISOString() }
-                : current.handoverSession
-            }));
-            setHandoverStatus("구매자가 인계를 요청했습니다. 판매자 승인 버튼을 눌러주세요.");
-          }
-          if (remoteStatus === "seller_approved" && session.status !== "seller_approved") {
-            setData((current) => ({
-              ...current,
-              handoverSession: current.handoverSession
-                ? { ...current.handoverSession, status: "seller_approved", updatedAt: remote.sellerApprovedAt ?? new Date().toISOString() }
-                : current.handoverSession
-            }));
-          }
-          if (remoteStatus === "completed") {
-            const bikeIdToRemove = session.bikeId ?? remote.activeBikeId;
-            setData((current) => removeBikeFromData(current, bikeIdToRemove));
-            setTransferText("");
-            setImportText("");
-            setHandoverStatus("구매자 수신 완료 · 판매자 기기에서 해당 바이크 데이터를 삭제했습니다.");
-            await deleteMaintenanceHandover(session.code, session.ownerToken ?? remote.ownerToken);
-          }
-          return;
-        }
-
-        if (session.role === "buyer") {
-          if (remoteStatus === "seller_approved") {
-            setData((current) => mergeImportedMaintenanceData(current, remote));
-            await updateMaintenanceHandover(session.code, {
-              ...remote,
-              status: "completed",
-              completedAt: new Date().toISOString()
-            });
-            setImportText("");
-            setTransferText("");
-            setHandoverStatus("판매자 승인 완료 · 인계 데이터를 자동 수신했습니다.");
-            setActiveTab("overview");
+    const sync = async () => {
+      if (handoverBusy.current || cancelled) return;
+      const session = storage.ref.current.handoverSession;
+      if (!session?.code) return;
+      const token = session.role === "seller" ? session.ownerToken : session.buyerToken;
+      if (!token) { setHandoverStatus("이전 버전의 인계입니다. 취소 후 새 코드를 생성해주세요."); return; }
+      await runHandover(async () => {
+        let response: HandoverResponse<MaintenanceHandoverData>;
+        try { response = await handoverClient.get<MaintenanceHandoverData>(session.code, token); }
+        catch (error) {
+          if (error instanceof HandoverError && error.status === 404) {
+            await commitData((current) => ({ ...current, handoverSession: null }));
+            setTransferText(""); setHandoverStatus("인계 코드가 만료되었거나 취소되었습니다. 기기 기록은 유지됩니다.");
             return;
           }
-          if (remoteStatus !== session.status) {
-            setData((current) => ({
-              ...current,
-              handoverSession: current.handoverSession
-                ? { ...current.handoverSession, status: remoteStatus, updatedAt: new Date().toISOString() }
-                : current.handoverSession
-            }));
-          }
+          throw error;
         }
-      } catch {
-        // Network errors should not interrupt the app; the next poll or button press can retry.
-      }
+        if (cancelled) return;
+        if (session.role === "buyer" && ["seller_approved", "completed"].includes(response.status)) {
+          await receiveHandover(session, response);
+        } else if (session.role === "seller" && response.status === "completed") {
+          await commitData((current) => ({ ...archiveBike(current, session.bikeId!, true),
+            handoverSession: current.handoverSession }));
+          await handoverClient.cancel(session.code, token);
+          await commitData((current) => ({ ...current, handoverSession: null }));
+          setTransferText(""); setHandoverStatus("인계가 완료되었습니다. 이전 바이크 기록은 휴지통에 30일간 보관됩니다.");
+        } else if (response.status !== session.status) {
+          await commitData((current) => ({ ...current, handoverSession: {
+            ...session, status: response.status, expiresAt: response.expiresAt
+          } }));
+          setHandoverStatus(handoverFlowStatusText(response.status));
+        }
+      });
     };
-
-    syncHandoverSession();
-    const timer = setInterval(syncHandoverSession, HANDOVER_POLL_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [data.handoverSession?.code, data.handoverSession?.role, data.handoverSession?.status, isHydrated]);
+    void sync();
+    const timer = setInterval(() => { void sync(); }, HANDOVER_POLL_MS);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [isHydrated, data.handoverSession?.code, data.handoverSession?.role]);
 
   const resetData = () => {
-    confirmDestructive("데이터 초기화", "이 기기에 저장된 모든 기록을 삭제할까요?", () => {
-      setData(emptyData);
+    confirmDestructive("데이터 초기화", "모든 바이크 기록을 휴지통으로 옮길까요? 30일 동안 복원할 수 있습니다.", async () => {
+      await moveToTrash((current) => current.bikes.reduce((next, bike) => archiveBike(next, bike.id), current));
       setActiveTab("overview");
       setTransferText("");
       setImportText("");
@@ -2683,14 +2659,98 @@ export default function App() {
     });
   };
 
+  const dialogs = <>
+    <ConfirmModal request={confirmRequest} onCancel={() => setConfirmRequest(null)} onConfirm={() => {
+      const action = confirmRequest?.onConfirm;
+      setConfirmRequest(null);
+      void Promise.resolve(action?.()).catch(() => setNotice("작업을 완료하지 못했습니다. 다시 시도해주세요."));
+    }} />
+    <ReadOnlyModal visible={Boolean(notice)} title="알림" onClose={() => setNotice("")} themeStyles={themeStyles}>
+      <Text style={[styles.cardDetail, themeStyles.cardDetail]}>{notice}</Text>
+    </ReadOnlyModal>
+    <ReadOnlyModal visible={trashOpen} title="휴지통 · 30일 보관" onClose={() => setTrashOpen(false)} themeStyles={themeStyles}>
+      {!liveTrash(data.trash).length ? <Text style={[styles.cardDetail, themeStyles.cardDetail]}>휴지통이 비어 있습니다.</Text> : null}
+      {liveTrash(data.trash).map((entry) => <View key={entry.id} style={[styles.recordCard, themeStyles.recordCard]}>
+        <Text style={[styles.cardTitle, themeStyles.cardTitle]}>{entry.label}</Text>
+        <Text style={[styles.cardSubtitle, themeStyles.cardSubtitle]}>{entry.payload.bikes[0]?.model} · 삭제 {entry.deletedAt.slice(0, 10)} · {Math.max(1, Math.ceil((Date.parse(entry.deletedAt) + 30 * MS_PER_DAY - Date.now()) / MS_PER_DAY))}일 남음</Text>
+        <View style={[styles.actionRow, { flexWrap: "wrap", marginTop: 10 }]}>
+          <Pressable accessibilityRole="button" accessibilityLabel={`${entry.label} 복원 미리보기`} style={styles.secondaryButtonWide} onPress={() => previewTrash(entry.id)}>
+            <Text style={styles.secondaryButtonText}>복원 미리보기</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" accessibilityLabel={`${entry.label} 영구 삭제`} style={styles.recordDeleteButton} onPress={() =>
+            confirmDestructive("영구 삭제", `${entry.label} 항목을 영구 삭제할까요? 휴지통에서 복원할 수 없습니다. 이전 백업 사본은 별도로 관리됩니다.`, async () => {
+              await commitData((current) => ({ ...current, trash: current.trash.filter((item) => item.id !== entry.id) }));
+              if (undoId === entry.id) setUndoId(null);
+            })}>
+            <Text style={styles.recordDeleteText}>영구 삭제</Text>
+          </Pressable>
+        </View>
+      </View>)}
+    </ReadOnlyModal>
+    <ReadOnlyModal visible={Boolean(restorePreview)} title={restorePreview?.title ?? "복원 미리보기"} onClose={() => !dataBusy && setRestorePreview(null)} themeStyles={themeStyles}>
+      {restorePreview ? <>
+        <DataPreview current={data} next={restorePreview.data} themeStyles={themeStyles} />
+        <Pressable accessibilityRole="button" disabled={dataBusy} style={styles.secondaryButtonWide} onPress={applyRestore}>
+          <Text style={styles.secondaryButtonText}>{dataBusy ? "복원 중" : restorePreview.trashId ? "이 기록 복원" : "확인 후 전체 복원"}</Text>
+        </Pressable>
+      </> : null}
+    </ReadOnlyModal>
+    <ReadOnlyModal visible={privacyOpen} title="개인정보처리방침" onClose={() => setPrivacyOpen(false)} themeStyles={themeStyles}>
+      {privacySections.map((section) => <View key={section.title} style={styles.sectionBlock}>
+        <Text style={[styles.cardTitle, themeStyles.cardTitle]}>{section.title}</Text>
+        <Text style={[styles.cardDetail, themeStyles.cardDetail]}>{section.text}</Text>
+      </View>)}
+      {privacyUrl ? <Pressable accessibilityRole="link" style={styles.secondaryButtonWide} onPress={() => openExternalUrl(privacyUrl)}>
+        <Text style={styles.secondaryButtonText}>웹에서 보기</Text>
+      </Pressable> : null}
+    </ReadOnlyModal>
+  </>;
+
+  const backupActions = <View style={styles.sectionBlock}>
+    <Text style={[styles.sectionTitle, themeStyles.sectionTitle]}>백업과 복원</Text>
+    <View style={[styles.actionRow, { flexWrap: "wrap" }]}>
+      <Pressable accessibilityRole="button" disabled={dataBusy} style={styles.secondaryButtonWide} onPress={exportBackup}>
+        <Text style={styles.secondaryButtonText}>백업 내보내기</Text>
+      </Pressable>
+      <Pressable accessibilityRole="button" disabled={dataBusy} style={styles.secondaryButtonWide} onPress={importBackup}>
+        <Text style={styles.secondaryButtonText}>파일에서 복원</Text>
+      </Pressable>
+    </View>
+    <Pressable accessibilityRole="button" disabled={dataBusy} style={styles.secondaryButtonWide} onPress={recoverPrevious}>
+      <Text style={styles.secondaryButtonText}>이전 정상 기록 복원</Text>
+    </Pressable>
+    <Pressable accessibilityRole="button" style={styles.secondaryButtonWide} onPress={() => setTrashOpen(true)}>
+      <Text style={styles.secondaryButtonText}>휴지통 {liveTrash(data.trash).length}건</Text>
+    </Pressable>
+  </View>;
+
+  const undoBanner = undoId && liveTrash(data.trash).some((entry) => entry.id === undoId) ? <View style={{ paddingVertical: 10, gap: 8 }}>
+    <Text style={[styles.cardDetail, themeStyles.cardDetail]}>휴지통으로 이동했습니다.</Text>
+    <Pressable accessibilityRole="button" style={styles.secondaryButtonWide} onPress={undoDelete}>
+      <Text style={styles.secondaryButtonText}>삭제 취소</Text>
+    </Pressable>
+  </View> : null;
+
   if (!isHydrated) {
     return (
       <SafeAreaView style={styles.safeArea}>
         <ExpoStatusBar style="dark" />
         <View style={styles.loadingScreen}>
           <Text style={styles.appName}>Moto Passbook</Text>
-          <Text style={styles.mutedText}>저장된 기록을 불러오는 중입니다.</Text>
+          <Text style={styles.mutedText}>{storage.error || "저장된 기록을 불러오는 중입니다."}</Text>
+          {storage.error ? <>
+            <Pressable accessibilityRole="button" style={styles.secondaryButtonWide} onPress={storage.load}>
+              <Text style={styles.secondaryButtonText}>다시 불러오기</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" style={styles.secondaryButtonWide} onPress={recoverPrevious}>
+              <Text style={styles.secondaryButtonText}>이전 정상 기록 복원</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" disabled={dataBusy} style={styles.secondaryButtonWide} onPress={importBackup}>
+              <Text style={styles.secondaryButtonText}>파일에서 복원</Text>
+            </Pressable>
+          </> : null}
         </View>
+        {dialogs}
       </SafeAreaView>
     );
   }
@@ -2705,13 +2765,53 @@ export default function App() {
   };
 
   if (!activeBike) {
-    return <BikeRegistrationScreen onSave={saveBike} themeStyles={themeStyles} themeMode={preferences.themeMode} />;
+    return <View style={[styles.flex, themeStyles.safeArea]}>
+      {undoBanner}
+      {storage.error ? <Pressable accessibilityRole="button" style={styles.secondaryButtonWide} onPress={() => { void storage.retrySave().catch(() => undefined); }}>
+        <Text style={styles.secondaryButtonText}>저장 실패 · 저장 재시도</Text>
+      </Pressable> : null}
+      <BikeRegistrationScreen onSave={saveBike} themeStyles={themeStyles} themeMode={preferences.themeMode} />
+      <View style={{ padding: 16, gap: 8 }}>
+        {handoverConfigured ? <Pressable accessibilityRole="button" style={styles.secondaryButtonWide} onPress={() => setHandoverEntryOpen(true)}>
+          <Text style={styles.secondaryButtonText}>인계 코드로 가져오기</Text>
+        </Pressable> : null}
+        <Pressable accessibilityRole="button" disabled={dataBusy} style={styles.secondaryButtonWide} onPress={importBackup}>
+          <Text style={styles.secondaryButtonText}>백업 파일에서 복원</Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" style={styles.secondaryButtonWide} onPress={() => setTrashOpen(true)}>
+          <Text style={styles.secondaryButtonText}>휴지통 {liveTrash(data.trash).length}건</Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" style={styles.secondaryButtonWide} onPress={() => setPrivacyOpen(true)}>
+          <Text style={styles.secondaryButtonText}>개인정보처리방침</Text>
+        </Pressable>
+      </View>
+      <ReadOnlyModal visible={handoverEntryOpen} title="차량 인계" onClose={() => setHandoverEntryOpen(false)} themeStyles={themeStyles}>
+        <HandoverScreen data={emptyData} handoverSession={data.handoverSession} transferText="" importText={importText}
+          handoverStatus={handoverStatus} onGenerateTransfer={generateTransfer} onChangeImportText={setImportText}
+          onImportTransfer={importTransfer} onApproveTransfer={approveTransfer} onCancelTransfer={cancelTransfer}
+          working={handoverWorking} themeStyles={themeStyles} />
+      </ReadOnlyModal>
+      {dialogs}
+    </View>;
   }
 
   return (
     <SafeAreaView style={[styles.safeArea, themeStyles.safeArea]}>
       <ExpoStatusBar style={preferences.themeMode === "dark" ? "light" : "dark"} />
       <ScrollView contentContainerStyle={[styles.scrollContent, themeStyles.scrollContent]} showsVerticalScrollIndicator={false}>
+        {undoBanner}
+        {bikeLockedForHandover(data, activeBikeId) ? <View style={{ gap: 8, paddingVertical: 12 }}>
+          <Text style={[styles.cardDetail, themeStyles.cardDetail]}>인계 진행 중 · 이 바이크의 기록 변경 잠금</Text>
+          <Pressable accessibilityRole="button" style={styles.secondaryButtonWide} onPress={cancelTransfer}>
+            <Text style={styles.secondaryButtonText}>인계 취소</Text>
+          </Pressable>
+        </View> : null}
+        {storage.error ? <View style={[styles.infoPanel, themeStyles.infoPanel]}>
+          <Text style={[styles.cardDetail, themeStyles.cardDetail]}>{storage.error}</Text>
+          <Pressable accessibilityRole="button" style={styles.secondaryButtonWide} onPress={() => { void storage.retrySave().catch(() => undefined); }}>
+            <Text style={styles.secondaryButtonText}>저장 재시도</Text>
+          </Pressable>
+        </View> : null}
         {activeTab === "overview" ? (
           <>
             <BikeSwitcher
@@ -2728,7 +2828,7 @@ export default function App() {
               reminderDue={reminderDue}
               nextReminderDate={nextReminderDate}
               latestActivityDate={latestActivity?.date ?? null}
-              onOpenOdometer={() => setOdometerOpen(true)}
+              onOpenOdometer={() => { setOdometerEditTarget(null); setOdometerOpen(true); }}
               onOpenBikeManage={() => setBikeEditOpen(true)}
             />
           </>
@@ -2748,6 +2848,7 @@ export default function App() {
 
         {activeTab === "maintenance" && (
           <MaintenanceScreen
+            key={activeBikeId}
             bike={activeBike}
             maintenanceRecords={activeData.maintenanceRecords}
             schedules={activeData.schedules}
@@ -2769,6 +2870,7 @@ export default function App() {
 
         {activeTab === "fuel" && (
           <FuelScreen
+            key={activeBikeId}
             records={activeData.fuelRecords}
             onAddFuel={openFuelModal}
             onEditFuel={openFuelEditModal}
@@ -2788,10 +2890,28 @@ export default function App() {
             onChangeImportText={setImportText}
             onImportTransfer={importTransfer}
             onApproveTransfer={approveTransfer}
+            onCancelTransfer={cancelTransfer}
+            working={handoverWorking}
             preferences={preferences}
             onChangePreferences={updatePreferences}
             themeStyles={themeStyles}
-          />
+          >
+            <View style={styles.sectionBlock}>
+              <View style={styles.rowBetween}>
+                <Text style={[styles.sectionTitle, themeStyles.sectionTitle]}>기기 알림</Text>
+                <Switch accessibilityLabel="키로수 및 기간 정비 알림" disabled={Platform.OS === "web"}
+                  value={preferences.remindersEnabled === true} onValueChange={toggleReminders} />
+              </View>
+              <Text style={[styles.cardDetail, themeStyles.cardDetail]}>{Platform.OS === "web" ? "휴대폰 앱에서 설정할 수 있습니다." : "키로수 입력 · 기간 정비 예정일 알림"}</Text>
+              <Pressable accessibilityRole="button" style={styles.secondaryButtonWide} onPress={() => setOdometerHistoryOpen(true)}>
+                <Text style={styles.secondaryButtonText}>키로수 입력 이력</Text>
+              </Pressable>
+            </View>
+            {backupActions}
+            <Pressable accessibilityRole="button" style={styles.secondaryButtonWide} onPress={() => setPrivacyOpen(true)}>
+              <Text style={styles.secondaryButtonText}>개인정보처리방침</Text>
+            </Pressable>
+          </SettingsScreen>
         )}
       </ScrollView>
 
@@ -2800,6 +2920,7 @@ export default function App() {
         latestOdometer={latestOdometer}
         initialSchedule={maintenanceTemplate}
         initialRecord={maintenanceEditTarget}
+        schedules={activeData.schedules}
         defaultShop={recentMaintenanceShop}
         themeStyles={themeStyles}
         onClose={() => {
@@ -2824,9 +2945,10 @@ export default function App() {
       <OdometerModal
         visible={odometerOpen}
         latestOdometer={latestOdometer}
+        initialRecord={odometerEditTarget}
         themeStyles={themeStyles}
-        onClose={() => setOdometerOpen(false)}
-        onSubmit={addOdometer}
+        onClose={() => { setOdometerOpen(false); setOdometerEditTarget(null); }}
+        onSubmit={odometerEditTarget ? updateOdometer : addOdometer}
       />
       <ScheduleModal
         visible={scheduleOpen}
@@ -2837,6 +2959,7 @@ export default function App() {
           setScheduleEditTarget(null);
         }}
         onSubmit={scheduleEditTarget ? updateSchedule : addSchedule}
+        onDelete={scheduleEditTarget ? () => deleteSchedule(scheduleEditTarget) : undefined}
       />
       <Modal visible={bikeOpen} animationType="slide" transparent onRequestClose={() => setBikeOpen(false)}>
         <View style={[styles.modalHost, themeStyles.safeArea]}>
@@ -2869,17 +2992,95 @@ export default function App() {
           />
         </View>
       </Modal>
-      <ConfirmModal
-        request={confirmRequest}
-        onCancel={() => setConfirmRequest(null)}
-        onConfirm={() => {
-          const action = confirmRequest?.onConfirm;
-          setConfirmRequest(null);
-          action?.();
-        }}
-      />
+      <ReadOnlyModal visible={odometerHistoryOpen} title="키로수 입력 이력" onClose={() => setOdometerHistoryOpen(false)} themeStyles={themeStyles}>
+        {activeData.odometerRecords.map((record) => <RecordCard key={record.id}
+          title={formatKm(record.odometerKm)} subtitle={record.date} amount="" detail={record.memo} themeStyles={themeStyles}
+          onEdit={() => { setOdometerHistoryOpen(false); setOdometerEditTarget(record); setOdometerOpen(true); }}
+          onDelete={() => deleteOdometer(record)} />)}
+        {!activeData.odometerRecords.length ? <Text style={[styles.cardDetail, themeStyles.cardDetail]}>키로수 입력 이력이 없습니다.</Text> : null}
+      </ReadOnlyModal>
+      {dialogs}
     </SafeAreaView>
   );
+}
+
+function RecordFilters({ filters, onChange, shops, shopLabel, count, themeStyles }: {
+  filters: RecordFilter; onChange: (filters: RecordFilter) => void; shops: string[]; shopLabel: string; count: number; themeStyles: ThemeStyles;
+}) {
+  const [shopOpen, setShopOpen] = useState(false);
+  const error = recordFilterError(filters);
+  const update = (key: keyof RecordFilter, value: string) => onChange({ ...filters, [key]: value });
+  return <View style={{ gap: 8, marginBottom: 12 }}>
+    <TextInput accessibilityLabel="기록 검색" value={filters.query} onChangeText={(value) => update("query", value)}
+      placeholder="기록 검색" style={[styles.input, themeStyles.input]} placeholderTextColor="#8792A0" />
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+      <TextInput accessibilityLabel="검색 시작일" value={filters.from} onChangeText={(value) => update("from", value)}
+        placeholder="시작일 YYYY-MM-DD" style={[styles.input, themeStyles.input, { flex: 1, minWidth: 140 }]} placeholderTextColor="#8792A0" />
+      <TextInput accessibilityLabel="검색 종료일" value={filters.to} onChangeText={(value) => update("to", value)}
+        placeholder="종료일 YYYY-MM-DD" style={[styles.input, themeStyles.input, { flex: 1, minWidth: 140 }]} placeholderTextColor="#8792A0" />
+    </View>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+      <Pressable accessibilityRole="button" accessibilityLabel={`${shopLabel} 필터`} style={[styles.secondaryButtonWide, { flexShrink: 1 }]} onPress={() => setShopOpen(true)}>
+        <Text style={styles.secondaryButtonText}>{filters.shop || `${shopLabel} 전체`}</Text>
+      </Pressable>
+      <Pressable accessibilityRole="button" style={styles.secondaryButtonWide} onPress={() => onChange({ ...emptyRecordFilter })}>
+        <Text style={styles.secondaryButtonText}>필터 초기화</Text>
+      </Pressable>
+      <Text style={[styles.cardSubtitle, themeStyles.cardSubtitle]}>{count}건</Text>
+    </View>
+    {error ? <Text accessibilityRole="alert" style={[styles.cardDetail, { color: "#B84A39" }]}>{error}</Text> : null}
+    <ReadOnlyModal visible={shopOpen} title={`${shopLabel} 선택`} onClose={() => setShopOpen(false)} themeStyles={themeStyles}>
+      {["", ...Array.from(new Set(shops.filter(Boolean))).sort()].map((shop) => <Pressable key={shop} accessibilityRole="button"
+        style={[styles.secondaryButtonWide, { marginBottom: 8 }]} onPress={() => { update("shop", shop); setShopOpen(false); }}>
+        <Text style={styles.secondaryButtonText}>{shop || "전체"}</Text>
+      </Pressable>)}
+    </ReadOnlyModal>
+  </View>;
+}
+
+function DataPreview({ current, next, themeStyles }: { current: AppData; next: AppData; themeStyles: ThemeStyles }) {
+  const groups = [
+    { label: "바이크", before: current.bikes, after: next.bikes },
+    { label: "정비", before: current.maintenanceRecords, after: next.maintenanceRecords },
+    { label: "주유", before: current.fuelRecords, after: next.fuelRecords },
+    { label: "키로수", before: current.odometerRecords, after: next.odometerRecords },
+    { label: "정비주기", before: current.schedules, after: next.schedules },
+    { label: "휴지통", before: current.trash, after: next.trash }
+  ];
+  return <View style={{ gap: 12, marginBottom: 16 }}>
+    <Text style={[styles.cardTitle, themeStyles.cardTitle]}>현재 → 복원 후</Text>
+    {groups.map((group) => {
+      const added = group.after.filter((item) => !group.before.some((old) => old.id === item.id)).length;
+      const removed = group.before.filter((item) => !group.after.some((next) => next.id === item.id)).length;
+      const changed = group.after.filter((item) => group.before.some((old) => old.id === item.id && JSON.stringify(old) !== JSON.stringify(item))).length;
+      return <View key={group.label}>
+        <Text style={[styles.cardSubtitle, themeStyles.cardSubtitle]}>{group.label} {group.before.length} → {group.after.length}</Text>
+        <Text style={[styles.cardDetail, themeStyles.cardDetail]}>추가 {added} · 변경 {changed} · 제거 {removed}</Text>
+      </View>;
+    })}
+    {next.bikes.map((bike) => <View key={bike.id} style={{ borderTopWidth: 1, borderTopColor: "#8792A0", paddingTop: 10 }}>
+      <Text style={[styles.cardTitle, themeStyles.cardTitle]}>{bike.manufacturer} {bike.model}</Text>
+      <Text style={[styles.cardDetail, themeStyles.cardDetail]}>{bike.plate} · {formatKm(latestOdometerFromData(dataForBike(next, bike.id)))}</Text>
+      {next.maintenanceRecords.filter((item) => item.bikeId === bike.id).slice(0, 3).map((item) =>
+        <Text key={item.id} style={[styles.cardDetail, themeStyles.cardDetail]}>{item.date} · {item.title} · {formatKrw(item.costKrw)}</Text>)}
+    </View>)}
+  </View>;
+}
+
+function ReadOnlyModal({ visible, title, onClose, themeStyles, children }: {
+  visible: boolean; title: string; onClose: () => void; themeStyles: ThemeStyles; children: React.ReactNode;
+}) {
+  return <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+    <SafeAreaView style={[styles.modalSafeArea, themeStyles.modalSafeArea]}>
+      <View style={[styles.modalHeader, themeStyles.modalHeader]}>
+        <Text style={[styles.modalTitle, themeStyles.modalTitle, styles.flex]}>{title}</Text>
+        <Pressable accessibilityRole="button" accessibilityLabel="닫기" onPress={onClose} style={styles.modalTextButton}>
+          <Text style={styles.modalTextButtonLabel}>닫기</Text>
+        </Pressable>
+      </View>
+      <ScrollView contentContainerStyle={styles.formContent}>{children}</ScrollView>
+    </SafeAreaView>
+  </Modal>;
 }
 
 function ConfirmModal({
@@ -3083,8 +3284,9 @@ function BikeRegistrationScreen({
 
   const submit = () => {
     const odometerKm = numberOnly(form.currentOdometer);
-    if (!form.manufacturer.trim() || !form.model.trim() || (!isEditing && odometerKm <= 0)) {
-      Alert.alert("오토바이 등록", "인터넷 목록에서 제조사와 모델명을 고르거나 직접 입력하고 현재 주행거리를 입력해주세요.");
+    if (!form.manufacturer.trim() || !form.model.trim() ||
+        (!isEditing && (!Number.isFinite(odometerKm) || odometerKm < 0 || !form.currentOdometer.trim()))) {
+      showAlert("오토바이 등록", "인터넷 목록에서 제조사와 모델명을 고르거나 직접 입력하고 현재 주행거리를 입력해주세요.");
       return;
     }
 
@@ -3258,11 +3460,7 @@ function Hero({
   onOpenOdometer: () => void;
   onOpenBikeManage: () => void;
 }) {
-  const alertText = alert
-    ? alert.dueInKm <= 0
-      ? `${alert.title} ${formatKm(Math.abs(alert.dueInKm))} 지남`
-      : `${alert.title} ${formatKm(alert.dueInKm)} 남음`
-    : "정비주기 등록 필요";
+  const alertText = alert ? `${alert.title} ${alertDueText(alert)}` : "정비주기 등록 필요";
   const reminderText = reminderDue ? "키로수 입력 필요" : `다음 알림 ${nextReminderDate}`;
   return (
     <View style={styles.hero}>
@@ -3348,14 +3546,14 @@ function OverviewScreen({
   data: AppData;
   latestOdometer: number;
   alerts: MaintenanceAlert[];
-  onAddMaintenance: (template?: Pick<ScheduleItem, "title" | "category" | "memo"> | null) => void;
+  onAddMaintenance: (template?: ScheduleItem | null) => void;
   onAddFuel: () => void;
   themeStyles: ThemeStyles;
 }) {
   const totalMaintenance = data.maintenanceRecords.reduce((sum, record) => sum + record.costKrw, 0);
   const totalFuel = data.fuelRecords.reduce((sum, record) => sum + record.costKrw, 0);
   const urgentCount = alerts.filter((alert) => alert.status !== "upcoming").length;
-  const recentMaintenance = data.maintenanceRecords[0];
+  const recentMaintenance = filterRecords(data.maintenanceRecords, emptyRecordFilter)[0];
   const [showAllAlerts, setShowAllAlerts] = useState(false);
   const [showAllUrgentAlerts, setShowAllUrgentAlerts] = useState(false);
   const [shopFinderAlert, setShopFinderAlert] = useState<MaintenanceAlert | null>(null);
@@ -3516,9 +3714,8 @@ function AlertCard({
   themeStyles: ThemeStyles;
 }) {
   const label = "정비기록";
-  const dueText =
-    alert.dueInKm <= 0 ? `${formatKm(Math.abs(alert.dueInKm))} 지남` : `${formatKm(alert.dueInKm)} 남음`;
-  const lastServiceText = alert.lastServiceKm ? `마지막 정비 ${formatKm(alert.lastServiceKm)}` : "정비 기록 없음";
+  const dueText = alertDueText(alert);
+  const lastServiceText = alert.lastServiceKm !== null ? `마지막 정비 ${formatKm(alert.lastServiceKm)} · ${alert.lastServiceDate}` : "정비 기록 없음";
   const referenceText = displayScheduleMemo(alert.memo);
 
   return (
@@ -3595,11 +3792,13 @@ function MaintenanceScreen({
   themeStyles: ThemeStyles;
 }) {
   const scheduleSource = scheduleSourceForBike(bike);
+  const [filters, setFilters] = useState<RecordFilter>(emptyRecordFilter);
   const [showAllMaintenanceRecords, setShowAllMaintenanceRecords] = useState(false);
-  const hasMoreMaintenanceRecords = maintenanceRecords.length > COLLAPSED_LIST_LIMIT;
+  const filtered = filterRecords(maintenanceRecords, filters);
+  const hasMoreMaintenanceRecords = filtered.length > COLLAPSED_LIST_LIMIT;
   const visibleMaintenanceRecords = showAllMaintenanceRecords
-    ? maintenanceRecords
-    : maintenanceRecords.slice(0, COLLAPSED_LIST_LIMIT);
+    ? filtered
+    : filtered.slice(0, COLLAPSED_LIST_LIMIT);
 
   return (
     <View style={styles.screenBlock}>
@@ -3626,6 +3825,9 @@ function MaintenanceScreen({
           </View>
         </View>
 
+        <RecordFilters filters={filters} onChange={(next) => { setFilters(next); setShowAllMaintenanceRecords(false); }}
+          shops={maintenanceRecords.map((record) => record.shop)} shopLabel="정비소" count={filtered.length} themeStyles={themeStyles} />
+        <Text style={[styles.cardSubtitle, themeStyles.cardSubtitle]}>조회 금액 {formatKrw(filtered.reduce((sum, item) => sum + item.costKrw, 0))}</Text>
         <View style={styles.listGap}>
           {visibleMaintenanceRecords.map((record) => (
             <RecordCard
@@ -3640,8 +3842,8 @@ function MaintenanceScreen({
               themeStyles={themeStyles}
             />
           ))}
-          {!maintenanceRecords.length ? (
-            <EmptyState title="아직 정비 기록이 없습니다" copy="정비를 마치면 기록을 추가해보세요." themeStyles={themeStyles} />
+          {!filtered.length ? (
+            <EmptyState title={maintenanceRecords.length ? "검색 결과가 없습니다" : "아직 정비 기록이 없습니다"} copy="" themeStyles={themeStyles} />
           ) : null}
         </View>
       </View>
@@ -3739,7 +3941,7 @@ function ScheduleCard({
         <View style={styles.flex}>
           <Text style={[styles.cardTitle, themeStyles.cardTitle]}>{schedule.title}</Text>
           <Text style={[styles.cardSubtitle, themeStyles.cardSubtitle]}>
-            {schedule.category} · {formatKm(schedule.intervalKm)}마다
+            {schedule.category} · {[schedule.intervalKm > 0 ? `${formatKm(schedule.intervalKm)}마다` : "", schedule.intervalMonths ? `${schedule.intervalMonths}개월마다` : ""].filter(Boolean).join(" · ")}
           </Text>
         </View>
         <Pressable style={styles.iconButton} onPress={onEdit}>
@@ -3881,8 +4083,10 @@ function FuelScreen({
   onDeleteFuel: (record: FuelRecord) => void;
   themeStyles: ThemeStyles;
 }) {
-  const totalCost = records.reduce((sum, record) => sum + record.costKrw, 0);
-  const totalLiters = records.reduce((sum, record) => sum + record.liters, 0);
+  const [filters, setFilters] = useState<RecordFilter>(emptyRecordFilter);
+  const filtered = filterRecords(records, filters);
+  const totalCost = filtered.reduce((sum, record) => sum + record.costKrw, 0);
+  const totalLiters = filtered.reduce((sum, record) => sum + record.liters, 0);
 
   return (
     <View style={styles.screenBlock}>
@@ -3894,9 +4098,10 @@ function FuelScreen({
           <Text style={styles.iconButtonDarkText}>추가</Text>
         </Pressable>
       </View>
-      <Text style={[styles.mutedText, themeStyles.mutedText]}>총 주유비 {formatKrw(totalCost)}</Text>
+      <RecordFilters filters={filters} onChange={setFilters} shops={records.map((record) => record.station)} shopLabel="주유소" count={filtered.length} themeStyles={themeStyles} />
+      <Text style={[styles.mutedText, themeStyles.mutedText]}>조회 주유비 {formatKrw(totalCost)}</Text>
       <View style={styles.listGap}>
-        {records.map((record) => (
+        {filtered.map((record) => (
           <RecordCard
             key={record.id}
             title={`${record.station} ${formatKm(record.odometerKm)}`}
@@ -3909,8 +4114,8 @@ function FuelScreen({
             themeStyles={themeStyles}
           />
         ))}
-        {!records.length ? (
-          <EmptyState title="주유 기록이 없습니다" copy="주유할 때마다 키로수와 비용을 남길 수 있습니다." themeStyles={themeStyles} />
+        {!filtered.length ? (
+          <EmptyState title={records.length ? "검색 결과가 없습니다" : "주유 기록이 없습니다"} copy="" themeStyles={themeStyles} />
         ) : null}
       </View>
     </View>
@@ -3927,6 +4132,8 @@ function HandoverScreen({
   onChangeImportText,
   onImportTransfer,
   onApproveTransfer,
+  onCancelTransfer,
+  working,
   themeStyles = makeThemeStyles("light", "normal")
 }: {
   data: AppData;
@@ -3938,6 +4145,8 @@ function HandoverScreen({
   onChangeImportText: (value: string) => void;
   onImportTransfer: () => Promise<void>;
   onApproveTransfer: () => void;
+  onCancelTransfer: () => void;
+  working: boolean;
   themeStyles: ThemeStyles;
 }) {
   const bike = data.bike;
@@ -3948,6 +4157,11 @@ function HandoverScreen({
     handoverSession?.role === "buyer" && handoverSession.status === "buyer_requested"
       ? "승인 확인 후 가져오기"
       : "인계 요청 보내기";
+
+  if (!handoverConfigured) return <View style={styles.sectionBlock}>
+    <Text style={[styles.sectionTitle, themeStyles.sectionTitle]}>차량 인계</Text>
+    <Text style={[styles.cardDetail, themeStyles.cardDetail]}>차량 인계 서비스 준비 중입니다.</Text>
+  </View>;
 
   return (
     <View style={styles.screenBlock}>
@@ -3965,7 +4179,7 @@ function HandoverScreen({
             <TransferStat label="정비" value={`${data.maintenanceRecords.length}건`} themeStyles={themeStyles} />
             <TransferStat label="주행거리" value={formatKm(currentOdometerKm)} themeStyles={themeStyles} />
           </View>
-          <Pressable style={[styles.primaryButton, styles.handoverGenerateButton]} onPress={onGenerateTransfer}>
+          <Pressable disabled={working || !bike} style={[styles.primaryButton, styles.handoverGenerateButton, !bike && { opacity: 0.4 }]} onPress={onGenerateTransfer}>
             <Text style={styles.primaryButtonText}>12자리 코드 생성</Text>
           </Pressable>
         </View>
@@ -3978,7 +4192,7 @@ function HandoverScreen({
               {handoverStatus || handoverFlowStatusText(handoverSession?.status)}
             </Text>
             {canApprove ? (
-              <Pressable style={styles.handoverApproveButton} onPress={onApproveTransfer}>
+              <Pressable disabled={working} style={styles.handoverApproveButton} onPress={onApproveTransfer}>
                 <Text style={styles.primaryButtonText}>인계 승인</Text>
               </Pressable>
             ) : null}
@@ -4002,9 +4216,13 @@ function HandoverScreen({
             style={[styles.input, themeStyles.handoverPanelInput, styles.handoverCodeInput, styles.handoverBuyerCodeInput]}
             placeholderTextColor="#7A8796"
           />
-          <Pressable style={styles.handoverImportButton} onPress={onImportTransfer}>
+          <Pressable disabled={working} style={styles.handoverImportButton} onPress={onImportTransfer}>
             <Text style={styles.primaryButtonText}>{importButtonText}</Text>
           </Pressable>
+          {!sellerCode && handoverStatus ? <Text style={[styles.handoverStatusText, themeStyles.handoverStatusText]}>{handoverStatus}</Text> : null}
+          {handoverSession ? <Pressable disabled={working} accessibilityRole="button" style={styles.secondaryButtonWide} onPress={onCancelTransfer}>
+            <Text style={styles.secondaryButtonText}>인계 취소</Text>
+          </Pressable> : null}
         </View>
       </View>
     </View>
@@ -4069,6 +4287,9 @@ function SettingsScreen({
   onChangeImportText,
   onImportTransfer,
   onApproveTransfer,
+  onCancelTransfer,
+  working,
+  children,
   preferences,
   onChangePreferences,
   themeStyles
@@ -4082,6 +4303,9 @@ function SettingsScreen({
   onChangeImportText: (value: string) => void;
   onImportTransfer: () => Promise<void>;
   onApproveTransfer: () => void;
+  onCancelTransfer: () => void;
+  working: boolean;
+  children?: React.ReactNode;
   preferences: AppPreferences;
   onChangePreferences: (patch: Partial<AppPreferences>) => void;
   themeStyles: ThemeStyles;
@@ -4136,6 +4360,7 @@ function SettingsScreen({
         </View>
       </View>
 
+      {children}
       <HandoverScreen
         data={handoverData}
         handoverSession={handoverSession}
@@ -4146,6 +4371,8 @@ function SettingsScreen({
         onChangeImportText={onChangeImportText}
         onImportTransfer={onImportTransfer}
         onApproveTransfer={onApproveTransfer}
+        onCancelTransfer={onCancelTransfer}
+        working={working}
         themeStyles={themeStyles}
       />
 
@@ -4240,6 +4467,7 @@ function MaintenanceModal({
   latestOdometer,
   initialSchedule,
   initialRecord,
+  schedules,
   defaultShop,
   themeStyles,
   onClose,
@@ -4247,13 +4475,16 @@ function MaintenanceModal({
 }: {
   visible: boolean;
   latestOdometer: number;
-  initialSchedule?: Pick<ScheduleItem, "title" | "category" | "memo"> | null;
+  initialSchedule?: ScheduleItem | null;
   initialRecord?: MaintenanceRecord | null;
+  schedules: ScheduleItem[];
   defaultShop: string;
   themeStyles: ThemeStyles;
   onClose: () => void;
   onSubmit: (record: MaintenanceRecord) => void;
 }) {
+  const [scheduleId, setScheduleId] = useState<string | null>(null);
+  const [schedulePickerOpen, setSchedulePickerOpen] = useState(false);
   const [form, setForm] = useState<MaintenanceForm>({
     date: todayIso(),
     odometerKm: String(latestOdometer),
@@ -4266,6 +4497,10 @@ function MaintenanceModal({
 
   useEffect(() => {
     if (visible) {
+      setScheduleId(initialRecord ? (initialRecord.scheduleId === undefined
+        ? schedules.find((item) => item.title.replace(/\s+/g, "") === initialRecord.title.replace(/\s+/g, ""))?.id ?? null
+        : initialRecord.scheduleId) : initialSchedule?.id ?? null);
+      setSchedulePickerOpen(false);
       setForm({
         date: initialRecord?.date ?? todayIso(),
         odometerKm: String(initialRecord?.odometerKm ?? latestOdometer),
@@ -4283,8 +4518,12 @@ function MaintenanceModal({
 
   const submit = () => {
     const odometerKm = numberOnly(form.odometerKm);
-    if (!form.title.trim() || odometerKm <= 0) {
-      Alert.alert("정비 기록", "정비명과 주행거리를 입력해주세요.");
+    if (!form.title.trim() || !Number.isFinite(odometerKm) || odometerKm < 0 || !form.odometerKm.trim()) {
+      showAlert("정비 기록", "정비명과 주행거리를 입력해주세요.");
+      return;
+    }
+    if (!isoDateParts(form.date) || form.date > todayIso() || !Number.isFinite(numberOnly(form.costKrw))) {
+      showAlert("입력 확인", "날짜와 비용을 확인해주세요. 미래 날짜는 사용할 수 없습니다.");
       return;
     }
     onSubmit({
@@ -4292,7 +4531,10 @@ function MaintenanceModal({
       bikeId: initialRecord?.bikeId,
       date: sanitizeIsoDate(form.date.trim() || todayIso()),
       odometerKm,
-      category: initialSchedule?.category ?? inferMaintenanceCategory(form.title, form.category),
+      category: schedules.find((item) => item.id === scheduleId)?.category ?? inferMaintenanceCategory(form.title, form.category),
+      scheduleId,
+      updatedAt: new Date().toISOString(),
+      odometerUpdatedAt: mileageTimestamp({ date: form.date, odometerKm }, initialRecord),
       title: form.title.trim(),
       shop: form.shop.trim() || "직접 기록",
       costKrw: numberOnly(form.costKrw),
@@ -4304,6 +4546,17 @@ function MaintenanceModal({
     <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
       <FormScaffold title={initialRecord ? "정비 기록 수정" : "정비 기록 추가"} onClose={onClose} onSubmit={submit} themeStyles={themeStyles}>
         <TextInput value={form.title} onChangeText={(v) => update("title", v)} placeholder="정비명" style={[styles.input, themeStyles.input]} placeholderTextColor="#8792A0" />
+        <Pressable accessibilityRole="button" accessibilityLabel="정비주기 연결" style={[styles.input, themeStyles.input]} onPress={() => setSchedulePickerOpen(!schedulePickerOpen)}>
+          <Text style={[styles.cardSubtitle, themeStyles.cardSubtitle]}>{schedules.find((item) => item.id === scheduleId)?.title ?? "정비주기 연결 안 함"}</Text>
+        </Pressable>
+        {schedulePickerOpen ? <View style={styles.listStack}>
+          {[{ id: "", title: "연결 안 함" }, ...schedules].map((item) => (
+            <Pressable key={item.id} accessibilityRole="button" style={[styles.secondaryButtonWide, { minHeight: 44 }]} onPress={() => {
+              setScheduleId(item.id || null); setSchedulePickerOpen(false);
+              if (!form.title.trim() && item.id) update("title", item.title);
+            }}><Text style={styles.secondaryButtonText}>{item.title}</Text></Pressable>
+          ))}
+        </View> : null}
         <View style={styles.twoColumn}>
           <TextInput value={form.date} onChangeText={(v) => update("date", v)} placeholder="날짜" style={[styles.input, themeStyles.input, styles.flex]} placeholderTextColor="#8792A0" />
           <TextInput value={form.odometerKm} onChangeText={(v) => update("odometerKm", v)} placeholder="주행거리 km" keyboardType="number-pad" style={[styles.input, themeStyles.input, styles.flex]} placeholderTextColor="#8792A0" />
@@ -4359,8 +4612,13 @@ function FuelModal({
 
   const submit = () => {
     const odometerKm = numberOnly(form.odometerKm);
-    if (odometerKm <= 0) {
-      Alert.alert("주유 기록", "주행거리를 입력해주세요.");
+    if (!Number.isFinite(odometerKm) || odometerKm < 0 || !form.odometerKm.trim()) {
+      showAlert("주유 기록", "주행거리를 입력해주세요.");
+      return;
+    }
+    if (!isoDateParts(form.date) || form.date > todayIso() ||
+        !Number.isFinite(numberOnly(form.liters)) || !Number.isFinite(numberOnly(form.costKrw))) {
+      showAlert("입력 확인", "날짜, 주유량과 비용을 확인해주세요. 미래 날짜는 사용할 수 없습니다.");
       return;
     }
     onSubmit({
@@ -4370,6 +4628,8 @@ function FuelModal({
       odometerKm,
       station: form.station.trim() || "주유 기록",
       liters: numberOnly(form.liters),
+      updatedAt: new Date().toISOString(),
+      odometerUpdatedAt: mileageTimestamp({ date: form.date, odometerKm }, initialRecord),
       costKrw: numberOnly(form.costKrw),
       memo: form.memo.trim()
     });
@@ -4396,35 +4656,42 @@ function FuelModal({
 function OdometerModal({
   visible,
   latestOdometer,
+  initialRecord,
   themeStyles,
   onClose,
   onSubmit
 }: {
   visible: boolean;
   latestOdometer: number;
+  initialRecord?: OdometerRecord | null;
   themeStyles: ThemeStyles;
   onClose: () => void;
   onSubmit: (record: OdometerRecord) => void;
 }) {
   const [odometerKm, setOdometerKm] = useState(String(latestOdometer));
   const [memo, setMemo] = useState("");
+  const [date, setDate] = useState(todayIso());
 
   useEffect(() => {
     if (visible) {
-      setOdometerKm(String(latestOdometer));
-      setMemo("");
+      setOdometerKm(String(initialRecord?.odometerKm ?? latestOdometer));
+      setMemo(initialRecord?.memo ?? "");
+      setDate(initialRecord?.date ?? todayIso());
     }
-  }, [latestOdometer, visible]);
+  }, [initialRecord, latestOdometer, visible]);
 
   const submit = () => {
     const nextOdometer = numberOnly(odometerKm);
-    if (nextOdometer <= 0) {
-      Alert.alert("키로수 입력", "주행거리를 입력해주세요.");
+    if (!Number.isFinite(nextOdometer) || nextOdometer < 0 || !odometerKm.trim() || !isoDateParts(date) || date > todayIso()) {
+      showAlert("키로수 입력", "주행거리를 입력해주세요.");
       return;
     }
     onSubmit({
-      id: newId("odo"),
-      date: todayIso(),
+      id: initialRecord?.id ?? newId("odo"),
+      bikeId: initialRecord?.bikeId,
+      date,
+      updatedAt: new Date().toISOString(),
+      odometerUpdatedAt: mileageTimestamp({ date, odometerKm: nextOdometer }, initialRecord),
       odometerKm: nextOdometer,
       memo: memo.trim() || "월간 알림에 따라 현재 키로수를 입력했습니다."
     });
@@ -4432,13 +4699,14 @@ function OdometerModal({
 
   return (
     <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
-      <FormScaffold title="현재 키로수 입력" onClose={onClose} onSubmit={submit} themeStyles={themeStyles}>
+      <FormScaffold title={initialRecord ? "키로수 수정" : "현재 키로수 입력"} onClose={onClose} onSubmit={submit} themeStyles={themeStyles}>
         <View style={[styles.infoPanel, themeStyles.infoPanel]}>
           <Text style={[styles.cardTitle, themeStyles.cardTitle]}>30일 알림용 주행거리 확인</Text>
           <Text style={[styles.cardDetail, themeStyles.cardDetail]}>정비나 주유 기록이 없어도 이 값으로 다음 정비 알림을 다시 계산합니다.</Text>
           <Text style={[styles.mutedStrong, themeStyles.mutedStrong]}>마지막 기록 {formatKm(latestOdometer)}</Text>
         </View>
         <TextInput value={odometerKm} onChangeText={setOdometerKm} placeholder="현재 주행거리 km" keyboardType="number-pad" style={[styles.input, themeStyles.input]} placeholderTextColor="#8792A0" />
+        <TextInput value={date} onChangeText={setDate} placeholder="날짜" style={[styles.input, themeStyles.input]} placeholderTextColor="#8792A0" />
         <TextInput value={memo} onChangeText={setMemo} placeholder="메모" multiline style={[styles.input, themeStyles.input, styles.memoInput]} placeholderTextColor="#8792A0" />
       </FormScaffold>
     </Modal>
@@ -4450,18 +4718,22 @@ function ScheduleModal({
   initialSchedule,
   themeStyles,
   onClose,
+  onDelete,
   onSubmit
 }: {
   visible: boolean;
   initialSchedule?: ScheduleItem | null;
   themeStyles: ThemeStyles;
   onClose: () => void;
+  onDelete?: () => void;
   onSubmit: (schedule: ScheduleItem) => void;
 }) {
   const [form, setForm] = useState<ScheduleForm>({
     title: "",
     category: "점검",
     intervalKm: "",
+    intervalMonths: "",
+    baselineDate: todayIso(),
     warningKm: "",
     memo: ""
   });
@@ -4472,6 +4744,8 @@ function ScheduleModal({
         title: initialSchedule?.title ?? "",
         category: initialSchedule?.category ?? "점검",
         intervalKm: initialSchedule ? String(initialSchedule.intervalKm) : "",
+        intervalMonths: initialSchedule?.intervalMonths ? String(initialSchedule.intervalMonths) : "",
+        baselineDate: initialSchedule?.baselineDate ?? todayIso(),
         warningKm: initialSchedule ? String(initialSchedule.warningKm) : "",
         memo: initialSchedule?.memo ?? ""
       });
@@ -4483,8 +4757,10 @@ function ScheduleModal({
 
   const submit = () => {
     const intervalKm = numberOnly(form.intervalKm);
-    if (!form.title.trim() || intervalKm <= 0) {
-      Alert.alert("정비주기", "항목명과 정비 주기를 입력해주세요.");
+    const intervalMonths = numberOnly(form.intervalMonths);
+    if (!form.title.trim() || !Number.isFinite(intervalKm) || !Number.isInteger(intervalMonths) || intervalMonths > 1200 ||
+        (intervalKm <= 0 && intervalMonths <= 0) || (intervalMonths > 0 && (!isoDateParts(form.baselineDate) || form.baselineDate > todayIso()))) {
+      showAlert("정비주기", "거리 또는 개월 주기를 입력해주세요. 개월은 1~1200의 정수이며 기준일은 오늘 이전이어야 합니다.");
       return;
     }
     onSubmit({
@@ -4493,6 +4769,8 @@ function ScheduleModal({
       title: form.title.trim(),
       category: form.category,
       intervalKm,
+      intervalMonths: intervalMonths || undefined,
+      baselineDate: intervalMonths ? form.baselineDate : undefined,
       warningKm: numberOnly(form.warningKm) || Math.min(1000, Math.floor(intervalKm * 0.2)),
       memo: form.memo.trim() || "사용자 기준으로 직접 추가한 항목입니다."
     });
@@ -4513,8 +4791,22 @@ function ScheduleModal({
             </Pressable>
           ))}
         </ScrollView>
-        <TextInput value={form.intervalKm} onChangeText={(v) => update("intervalKm", v)} placeholder="주기 km" keyboardType="number-pad" style={[styles.input, themeStyles.input]} placeholderTextColor="#8792A0" />
+        <View>
+          <Text style={[styles.cardSubtitle, themeStyles.cardSubtitle]}>거리 주기 (km)</Text>
+          <TextInput accessibilityLabel="주기 km" value={form.intervalKm} onChangeText={(v) => update("intervalKm", v)} placeholder="주기 km" keyboardType="number-pad" style={[styles.input, themeStyles.input]} placeholderTextColor="#8792A0" />
+        </View>
+        <View>
+          <Text style={[styles.cardSubtitle, themeStyles.cardSubtitle]}>기간 주기 (개월)</Text>
+          <TextInput accessibilityLabel="주기 개월" value={form.intervalMonths} onChangeText={(v) => update("intervalMonths", v)} placeholder="주기 개월 (선택)" keyboardType="number-pad" style={[styles.input, themeStyles.input]} placeholderTextColor="#8792A0" />
+        </View>
+        {numberOnly(form.intervalMonths) > 0 ? <View>
+          <Text style={[styles.cardSubtitle, themeStyles.cardSubtitle]}>정비 기록이 없을 때 기준일</Text>
+          <TextInput accessibilityLabel="기간 기준일" value={form.baselineDate} onChangeText={(v) => update("baselineDate", v)} placeholder="YYYY-MM-DD" style={[styles.input, themeStyles.input]} placeholderTextColor="#8792A0" />
+        </View> : null}
         <TextInput value={form.memo} onChangeText={(v) => update("memo", v)} placeholder="메모" multiline style={[styles.input, themeStyles.input, styles.memoInput]} placeholderTextColor="#8792A0" />
+        {onDelete ? <Pressable accessibilityRole="button" style={styles.recordDeleteButton} onPress={onDelete}>
+          <Text style={styles.recordDeleteText}>정비주기 삭제</Text>
+        </Pressable> : null}
       </FormScaffold>
     </Modal>
   );
@@ -4564,6 +4856,7 @@ const colors = {
 };
 
 const styles = StyleSheet.create({
+  listStack: { gap: 8 },
   safeArea: {
     flex: 1,
     backgroundColor: colors.background,

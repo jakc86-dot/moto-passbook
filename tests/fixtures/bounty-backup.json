@@ -1,0 +1,35 @@
+{
+  "format": "moto-passbook-backup",
+  "version": 1,
+  "exportedAt": "2026-10-09T01:00:00Z",
+  "data": {
+    "version": 1,
+    "bikes": [
+      { "id": "qa-adv", "manufacturer": "HONDA", "model": "ADV160", "nickname": "ADV160", "year": "2026", "plate": "QA-01", "frameNo": "TEST", "createdAt": "2026-01-01" },
+      { "id": "qa-bmw", "manufacturer": "BMW", "model": "R 1250 GS", "nickname": "R 1250 GS", "year": "2026", "plate": "QA-02", "frameNo": "TEST", "createdAt": "2026-01-01" }
+    ],
+    "activeBikeId": "qa-adv",
+    "maintenanceRecords": [
+      { "id": "qa-oil", "bikeId": "qa-adv", "date": "2026-10-09", "odometerKm": 7900, "title": "엔진오일 교환", "category": "엔진오일", "shop": "알파 정비소", "costKrw": 30000, "memo": "QA 확인용", "scheduleId": "qa-oil-cycle", "updatedAt": "2026-10-09T01:00:00Z" },
+      { "id": "qa-tire", "bikeId": "qa-adv", "date": "2026-09-01", "odometerKm": 7000, "title": "타이어 점검", "category": "타이어", "shop": "베타 정비소", "costKrw": 40000, "memo": "공기압 확인", "scheduleId": null },
+      { "id": "qa-fluid", "bikeId": "qa-adv", "date": "2026-07-01", "odometerKm": 6000, "title": "브레이크액 교환", "category": "브레이크", "shop": "알파 정비소", "costKrw": 8000, "memo": "QA 기간 계산용", "scheduleId": "qa-fluid-cycle" }
+    ],
+    "fuelRecords": [
+      { "id": "qa-fuel-1", "bikeId": "qa-adv", "date": "2026-10-09", "odometerKm": 8050, "station": "알파 주유소", "liters": 10, "costKrw": 20000, "memo": "", "updatedAt": "2026-10-09T02:00:00Z" },
+      { "id": "qa-fuel-2", "bikeId": "qa-adv", "date": "2026-09-01", "odometerKm": 7050, "station": "베타 주유소", "liters": 5, "costKrw": 10000, "memo": "QA" }
+    ],
+    "odometerRecords": [
+      { "id": "qa-mileage", "bikeId": "qa-adv", "date": "2026-10-09", "odometerKm": 8100, "memo": "현재 주행거리", "updatedAt": "2026-10-09T03:00:00Z" }
+    ],
+    "schedules": [
+      { "id": "qa-oil-cycle", "bikeId": "qa-adv", "title": "엔진오일 교환", "category": "엔진오일", "intervalKm": 5000, "intervalMonths": 6, "baselineDate": "2026-01-01", "warningKm": 500, "memo": "QA 사용자 주기" },
+      { "id": "qa-fluid-cycle", "bikeId": "qa-adv", "title": "브레이크액 교환", "category": "브레이크", "intervalKm": 20000, "intervalMonths": 3, "baselineDate": "2026-01-01", "warningKm": 500, "memo": "QA 사용자 주기" },
+      { "id": "qa-period-only", "bikeId": "qa-adv", "title": "기간 점검", "category": "점검", "intervalKm": 0, "intervalMonths": 6, "baselineDate": "2026-04-01", "warningKm": 0, "memo": "QA 기간 전용" },
+      { "id": "schedule-qa-adv-12-chain", "bikeId": "qa-adv", "title": "체인 청소/윤활 및 장력 점검", "category": "체인", "intervalKm": 1000, "warningKm": 100, "memo": "이전 버전 자동 항목 검증용" }
+    ],
+    "dismissedAlertKeys": [],
+    "preferences": { "themeMode": "dark", "textSizeMode": "normal", "remindersEnabled": false },
+    "handoverSession": null,
+    "trash": []
+  }
+}
